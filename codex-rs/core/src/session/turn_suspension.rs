@@ -104,6 +104,18 @@ pub(super) async fn suspend_turn_and_shutdown(
         .clear_pending(&closing.state, &closing.prompts, task.pending_input)
         .await;
 
+    // The suspended task may have stopped mid-drain with tool calls still open. Close them and
+    // flush deferred user context before the final writer flush, so context the client was
+    // already told was accepted lands in the rollout instead of being lost with the handoff.
+    let _ = session
+        .flush_tool_pair_barrier(task.turn_context.as_ref())
+        .await;
+    // The turn no longer owns barrier state; a recovery worker must not inherit a stale flag.
+    // Clear it only after the flush so records racing the teardown still take the barrier path.
+    session
+        .turn_active
+        .store(false, std::sync::atomic::Ordering::Release);
+
     // The root task has stopped without a terminal event. Stop the rest of the tree
     // even if the suspension caller disconnects during cleanup.
     // The host owns the separate tree-cleanup wait and any persistence-writer fencing.
