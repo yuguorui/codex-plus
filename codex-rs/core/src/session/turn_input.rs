@@ -1089,6 +1089,8 @@ impl Session {
             && Arc::ptr_eq(&active_turn.turn_state, turn_state)
         {
             let removed = active_turn_guard.take();
+            self.turn_active
+                .store(false, std::sync::atomic::Ordering::Release);
             drop(active_turn_guard);
             drop(removed);
             true
