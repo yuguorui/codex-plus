@@ -1069,6 +1069,8 @@ impl Session {
             && Arc::ptr_eq(&active_turn.turn_state, turn_state)
         {
             *active_turn_guard = None;
+            self.turn_active
+                .store(false, std::sync::atomic::Ordering::Release);
             true
         } else {
             false

@@ -1245,6 +1245,26 @@ fn base_mock(matcher: impl Match + 'static) -> (MockBuilder, ResponseMock) {
     (mock, response_mock)
 }
 
+fn chat_mock() -> (MockBuilder, ResponseMock) {
+    let response_mock = ResponseMock {
+        requests: Arc::default(),
+        request_log_updated: Arc::default(),
+    };
+    let recorder = response_mock.clone();
+    let mock = Mock::given(method("POST"))
+        .and(path_regex(".*/chat/completions$"))
+        .and(move |request: &wiremock::Request| {
+            recorder
+                .requests
+                .lock()
+                .unwrap()
+                .push(ResponsesRequest(request.clone()));
+            recorder.request_log_updated.notify_waiters();
+            true
+        });
+    (mock, response_mock)
+}
+
 fn models_mock() -> (MockBuilder, ModelsMock) {
     let models_mock = ModelsMock::new();
     let mock = Mock::given(method("GET"))
@@ -1262,6 +1282,15 @@ where
 
 pub async fn mount_sse_once(server: &MockServer, body: String) -> ResponseMock {
     mount_response_once(server, sse_response(body)).await
+}
+
+pub async fn mount_chat_sse_once(server: &MockServer, body: String) -> ResponseMock {
+    let (mock, response_mock) = chat_mock();
+    mock.respond_with(sse_response(body))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    response_mock
 }
 
 pub async fn mount_models_once(server: &MockServer, body: ModelsResponse) -> ModelsMock {
