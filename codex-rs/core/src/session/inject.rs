@@ -314,14 +314,20 @@ impl Session {
         let (items, images) = self
             .prepare_input_items(turn_context, turn_context.model_info(), items)
             .await?;
-        Ok(self
+        let outcome = self
             .record_prepared_conversation_items(
                 turn_context,
                 turn_context.model_info(),
                 items,
                 images,
             )
-            .await)
+            .await;
+        Ok(outcome
+            .sealed
+            .iter()
+            .filter_map(|item| item.metadata.as_ref()?.history_sequence)
+            .max()
+            .unwrap_or_default())
     }
 
     pub(crate) fn annotate_client_response_item(
@@ -379,8 +385,15 @@ impl Session {
         source: HistorySource<'_>,
     ) -> u64 {
         let (items, images) = self.prepare_history_media(turn, model, items, source).await;
-        self.record_prepared_conversation_items(turn, model, items, images)
-            .await
+        let outcome = self
+            .record_prepared_conversation_items(turn, model, items, images)
+            .await;
+        outcome
+            .sealed
+            .iter()
+            .filter_map(|item| item.metadata.as_ref()?.history_sequence)
+            .max()
+            .unwrap_or_default()
     }
 
     pub(crate) async fn record_input_item(
@@ -402,15 +415,22 @@ impl Session {
         let (items, images) = self
             .prepare_input_items(turn, model_info, vec![item])
             .await?;
-        self.record_prepared_items(
-            turn,
-            model_info,
-            items,
-            images,
-            sealed_chunk.then_some(DurableRecord::RealtimeChunk),
-            Some(origin),
-        )
-        .await
+        let outcome = self
+            .record_prepared_items(
+                turn,
+                model_info,
+                items,
+                images,
+                sealed_chunk.then_some(DurableRecord::RealtimeChunk),
+                Some(origin),
+            )
+            .await?;
+        Ok(outcome
+            .sealed
+            .iter()
+            .filter_map(|item| item.metadata.as_ref()?.history_sequence)
+            .max()
+            .unwrap_or_default())
     }
 
     /// Injects items into active work, or records them without starting a turn.
