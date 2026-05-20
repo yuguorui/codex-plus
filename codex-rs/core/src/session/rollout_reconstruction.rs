@@ -22,6 +22,7 @@ pub(crate) struct RolloutReconstruction {
     pub(super) reference_context_item: Option<TurnContextItem>,
     pub(super) turn_attribution: Option<TurnAttribution>,
     pub(super) world_state_baseline: Option<WorldStateSnapshot>,
+    pub(super) tool_pair_repair_report: crate::context_manager::ToolPairRepairReport,
     pub(super) window_number: u64,
     pub(super) first_window_id: Option<ContextWindowId>,
     pub(super) previous_window_id: Option<ContextWindowId>,
@@ -203,7 +204,12 @@ impl Session {
             thread_id: self.thread_id(),
             policy,
         });
-        ContextManager::reconstruct_rollout(
+        let repair_tool_pairs = matches!(
+            turn_context.provider.info().wire_api,
+            codex_model_provider_info::WireApi::Chat
+                | codex_model_provider_info::WireApi::Anthropic
+        );
+        ContextManager::reconstruct_rollout_inner(
             rollout_items,
             turn_context.history_mode,
             |ids| {
@@ -217,6 +223,7 @@ impl Session {
                 )
             },
             turn_context.model_info().truncation_policy.into(),
+            repair_tool_pairs,
         )
     }
 }
@@ -228,6 +235,22 @@ impl ContextManager {
         history_mode: ThreadHistoryMode,
         create_history: impl FnOnce(codex_thread_context_ids::ThreadContextIds) -> Self,
         truncation_policy: TruncationPolicy,
+    ) -> RolloutReconstruction {
+        Self::reconstruct_rollout_inner(
+            rollout_items,
+            history_mode,
+            create_history,
+            truncation_policy,
+            /*repair_tool_pairs*/ false,
+        )
+    }
+
+    fn reconstruct_rollout_inner(
+        rollout_items: &[RolloutItem],
+        history_mode: ThreadHistoryMode,
+        create_history: impl FnOnce(codex_thread_context_ids::ThreadContextIds) -> Self,
+        truncation_policy: TruncationPolicy,
+        repair_tool_pairs: bool,
     ) -> RolloutReconstruction {
         // Reconstruction may mint temporary revisions before restoring durable ones.
         // Use an independent allocator for replay.
@@ -706,6 +729,14 @@ impl ContextManager {
             previous_id: None,
             id: None,
         });
+        if repair_tool_pairs {
+            // Persisted history can contain malformed tool pairs from older builds or interrupted
+            // processes. Live turns reorder; replay on adjacent-result wires (Chat/Anthropic)
+            // drops the bad pairs and reports them to the UI. Responses API accepts non-adjacent
+            // pairs, so leave them untouched.
+            history.repair_replayed_tool_pairs();
+        }
+        let tool_pair_repair_report = history.take_tool_pair_repair_report();
         RolloutReconstruction {
             retained_context: history.retained_context().clone(),
             guardian_history: history.guardian_history_checkpoint(),
@@ -716,6 +747,7 @@ impl ContextManager {
             reference_context_item,
             turn_attribution,
             world_state_baseline,
+            tool_pair_repair_report,
             window_number: window.number,
             first_window_id: window.first_id,
             previous_window_id: window.previous_id,

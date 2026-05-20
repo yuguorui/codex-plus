@@ -148,3 +148,35 @@ text([empty.description === "Prefix\n\n\n\n" + instructions, others.length]);
     session.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
 }
+
+#[test]
+fn rejects_command_object_shaped_exec_input() {
+    assert!(is_command_shaped_exec_input("{\"cmd\":\"ls\"}"));
+    assert!(is_command_shaped_exec_input("  \n { \"cmd\" : \"ls\" }"));
+    assert!(is_command_shaped_exec_input("{\"command\":\"ls\"}"));
+    assert!(is_command_shaped_exec_input("\u{feff}{\"cmd\":\"ls\"}"));
+    assert!(!is_command_shaped_exec_input(
+        "await tools.exec_command({ cmd: \"ls\" })"
+    ));
+    assert!(!is_command_shaped_exec_input("({ \"cmd\": \"ls\" })"));
+    assert!(!is_command_shaped_exec_input("return 1"));
+    assert!(!is_command_shaped_exec_input(
+        "{\"input\":\"return 1\",\"cmd\":\"ls\"}"
+    ));
+}
+
+#[test]
+fn code_mode_handler_accepts_only_custom_payloads() {
+    let handler = CodeModeExecuteHandler::new(
+        create_code_mode_tool("test".to_string()),
+        Vec::new(),
+        ToolCatalogFormat::Legacy,
+    );
+
+    assert!(handler.matches_kind(&ToolPayload::Custom {
+        input: "return 1".to_string(),
+    }));
+    assert!(!handler.matches_kind(&ToolPayload::Function {
+        arguments: "{}".to_string(),
+    }));
+}

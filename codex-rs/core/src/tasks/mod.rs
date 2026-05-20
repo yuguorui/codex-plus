@@ -369,6 +369,8 @@ impl Session {
                 reason: NotSubmittedReason::Superseded,
             };
         };
+        self.turn_active
+            .store(true, std::sync::atomic::Ordering::Release);
         // Record lineage only when the turn starts. Settings changes can invalidate a reservation.
         crate::cyber_access_program::record_prediction_source(self, &turn_context);
         self.record_started_turn(
@@ -721,6 +723,16 @@ impl Session {
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
+        // The turn is gone, so any call it left open can never receive a real result. For Chat
+        // and Anthropic, close those pairs before recording the final pending input: a user
+        // prompt queued behind a stuck call must land after a complete call/output block, and
+        // the next turn must not inherit a barrier that can no longer advance. Responses accepts
+        // context between a call and its output, so it keeps the historical ordering.
+        if crate::session::tool_pair_barrier_policy(turn_context.as_ref())
+            == crate::context_manager::ToolPairBarrierPolicy::AdjacentResults
+        {
+            let _ = self.flush_tool_pair_barrier(turn_context.as_ref()).await;
+        }
         let (
             turn_had_memory_citation,
             turn_tool_calls,
@@ -1142,6 +1154,13 @@ impl Session {
             review::abort_review(Arc::clone(self), Arc::clone(&running.turn_context)).await;
         }
 
+        // The aborted turn may have died mid-drain with tool calls still open. Close them with
+        // synthetic results before recording user-visible context so the tool-pair ordering
+        // invariant holds in the rollout and in the next request.
+        let _ = self
+            .flush_tool_pair_barrier(running.turn_context.as_ref())
+            .await;
+
         let interrupted = reason == TurnAbortReason::Interrupted;
         if interrupted {
             running
@@ -1214,6 +1233,11 @@ impl Session {
         if scope == AbortScope::IfNoPendingInput {
             self.clear_inactive_turn(&state).await;
         }
+        // The abort marker above was recorded while this turn still counted as active. Clear the
+        // flag now, before pending work can start a fresh turn, so the new turn owns the barrier
+        // state instead of being silently disabled by a late clear.
+        self.turn_active
+            .store(false, std::sync::atomic::Ordering::Release);
         // A bulk abort releases waiting submissions before checking for work.
         // A targeted abort (including a conditional Stop) checks first.
         let resources = (state, prompts, waiters);

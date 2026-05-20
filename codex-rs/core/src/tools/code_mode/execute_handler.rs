@@ -123,6 +123,14 @@ impl CodeModeExecuteHandler {
         code: String,
         telemetry: &mut CodeModeToolCallGuard,
     ) -> Result<CodeModeToolOutput, FunctionCallError> {
+        // Some Chat models confuse the freeform `exec` tool with a shell function and send
+        // `{"cmd": ...}`. Reject that shape explicitly instead of feeding it to the JS parser.
+        if is_command_shaped_exec_input(&code) {
+            return Err(FunctionCallError::RespondToModel(
+                "exec expects raw JavaScript source text in the `input` field, not a `{\"cmd\": ...}` object."
+                    .to_string(),
+            ));
+        }
         let exec = ExecContext {
             session,
             turn: Arc::clone(&step_context.turn),
@@ -300,6 +308,15 @@ impl CoreToolRuntime for CodeModeExecuteHandler {
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
         matches!(payload, ToolPayload::Custom { .. })
     }
+}
+fn is_command_shaped_exec_input(code: &str) -> bool {
+    // Chat models sometimes emit a JSON command object instead of freeform JS. Parse the
+    // document instead of matching a prefix so whitespace and `"command"` aliases are covered.
+    let trimmed = code.trim_start_matches('\u{feff}').trim_start();
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(trimmed) else {
+        return false;
+    };
+    !object.contains_key("input") && (object.contains_key("cmd") || object.contains_key("command"))
 }
 
 #[cfg(test)]
