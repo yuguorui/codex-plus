@@ -277,13 +277,20 @@ impl Session {
         let (annotated_items, image_preparations) = self
             .prepare_conversation_items_for_history(turn_context, model_info, items)
             .await;
-        self.record_prepared_conversation_items(
-            turn_context,
-            model_info,
-            annotated_items,
-            image_preparations,
-        )
-        .await
+        let outcome = self
+            .record_prepared_conversation_items(
+                turn_context,
+                model_info,
+                annotated_items,
+                image_preparations,
+            )
+            .await;
+        outcome
+            .sealed
+            .iter()
+            .filter_map(|item| item.metadata.as_ref()?.history_sequence)
+            .max()
+            .unwrap_or_default()
     }
 
     pub(crate) async fn record_input_item(
@@ -313,8 +320,8 @@ impl Session {
             sealed_chunk.then_some(RealtimeRecord::Chunk),
             Some(origin),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok(())
     }
 
     /// Injects items into active work, or records them without starting a turn.
