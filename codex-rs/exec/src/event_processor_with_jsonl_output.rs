@@ -698,9 +698,9 @@ impl EventProcessorWithJsonOutput {
                 usage.input_tokens += delta(&mut previous.input_tokens, total.input_tokens);
                 usage.cached_input_tokens +=
                     delta(&mut previous.cached_input_tokens, total.cached_input_tokens);
-                usage.cache_write_input_tokens += delta(
-                    &mut previous.cache_write_input_tokens,
-                    total.cache_write_input_tokens,
+                usage.cache_creation_input_tokens += delta(
+                    &mut previous.cache_creation_input_tokens,
+                    total.cache_creation_input_tokens,
                 );
                 usage.output_tokens += delta(&mut previous.output_tokens, total.output_tokens);
                 usage.reasoning_output_tokens += delta(
