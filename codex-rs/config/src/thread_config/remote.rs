@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use codex_model_provider_info::EnvKeyAuthScheme;
 use codex_model_provider_info::ModelProviderCapabilities;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::WireApi;
@@ -163,6 +164,7 @@ fn model_provider_from_proto(
     let wire_api = match proto::WireApi::try_from(provider.wire_api) {
         Ok(proto::WireApi::Responses) => WireApi::Responses,
         Ok(proto::WireApi::Chat) => WireApi::Chat,
+        Ok(proto::WireApi::Anthropic) => WireApi::Anthropic,
         Ok(proto::WireApi::Unspecified) => {
             return Err(parse_error("remote thread config omitted wire_api"));
         }
@@ -179,6 +181,16 @@ fn model_provider_from_proto(
         model_catalog_url: provider.model_catalog_url.map(Into::into),
         usage_url: provider.usage_url.map(Into::into),
         env_key: provider.env_key,
+        env_key_auth: provider
+            .env_key_auth
+            .map(|scheme| {
+                scheme.parse::<EnvKeyAuthScheme>().map_err(|err| {
+                    parse_error(format!(
+                        "remote thread config returned invalid env_key_auth: {err}"
+                    ))
+                })
+            })
+            .transpose()?,
         env_key_instructions: provider.env_key_instructions,
         experimental_bearer_token: provider.experimental_bearer_token.map(Into::into),
         auth: provider
@@ -235,6 +247,7 @@ fn model_provider_to_proto(
         model_catalog_url,
         usage_url,
         env_key,
+        env_key_auth,
         env_key_instructions,
         experimental_bearer_token,
         auth,
@@ -269,6 +282,7 @@ fn model_provider_to_proto(
         usage_url: usage_url.map(RedactedString::into_inner),
         credential_file: credential_file.map(|path| path.to_string_lossy().into_owned()),
         env_key,
+        env_key_auth: env_key_auth.map(|scheme| scheme.to_string()),
         env_key_instructions,
         experimental_bearer_token: experimental_bearer_token.map(RedactedString::into_inner),
         auth: auth.map(model_provider_auth_to_proto),
@@ -358,6 +372,7 @@ fn proto_wire_api(wire_api: WireApi) -> proto::WireApi {
     match wire_api {
         WireApi::Responses => proto::WireApi::Responses,
         WireApi::Chat => proto::WireApi::Chat,
+        WireApi::Anthropic => proto::WireApi::Anthropic,
     }
 }
 
@@ -551,6 +566,7 @@ mod tests {
                             }),
                             credential_file: None,
                             env_key: None,
+                            env_key_auth: None,
                             env_key_instructions: None,
                             experimental_bearer_token: None,
                             auth: Some(proto::ModelProviderAuthInfo {
@@ -644,6 +660,7 @@ mod tests {
             model_catalog_url: Some("http://127.0.0.1:8061/api/codex/models".into()),
             usage_url: Some("http://127.0.0.1:8061/api/codex/usage/me".into()),
             env_key: None,
+            env_key_auth: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
             auth: Some(ModelProviderAuthInfo {

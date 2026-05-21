@@ -46,6 +46,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::InvalidRequest { .. }
         | ApiError::AccessProgramNotEnabled { .. }
         | ApiError::StrongSessionRequired { .. }
+        | ApiError::InvalidToolArguments(_)
         | ApiError::InvalidAudioInput { .. }
         | ApiError::ModelNotFound { .. }
         | ApiError::InvalidPrompt { .. }
@@ -107,6 +108,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
         }
         ApiError::StrongSessionRequired { message } => {
             CodexErrorDetails::StrongSessionRequired(ProviderRejection::Stream(message)).into()
+        }
+        ApiError::InvalidToolArguments(error) => {
+            CodexErr::new(CodexErrorDetails::InvalidToolArguments(error))
         }
         ApiError::InvalidAudioInput { message, kind } => {
             CodexErr::new(CodexErrorDetails::InvalidAudioInput { message, kind })

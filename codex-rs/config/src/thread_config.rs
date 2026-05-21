@@ -301,6 +301,7 @@ mod tests {
             model_catalog_url: None,
             usage_url: None,
             env_key: None,
+            env_key_auth: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
             auth: None,
