@@ -2,6 +2,7 @@ use crate::rate_limits::RateLimitError;
 use codex_client::TransportError;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErrorSubreason;
+use codex_protocol::error::InvalidToolArgumentsError;
 use codex_protocol::error::ResponseIncompleteError;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::MisalignmentErrorDetails;
@@ -47,6 +48,8 @@ pub enum ApiError {
     RateLimit(String),
     #[error("invalid request: {message}")]
     InvalidRequest { message: String },
+    #[error("{0}")]
+    InvalidToolArguments(Box<InvalidToolArgumentsError>),
     #[error("{message}")]
     AccessProgramNotEnabled { message: String },
     #[error("{message}")]
