@@ -161,6 +161,7 @@ impl From<ChatUsage> for TokenUsage {
                 .prompt_tokens_details
                 .and_then(|details| details.cached_tokens)
                 .unwrap_or_default(),
+            cache_creation_input_tokens: 0,
             cache_write_input_tokens: 0,
             output_tokens: value.completion_tokens,
             reasoning_output_tokens: value
@@ -961,6 +962,7 @@ mod tests {
                 token_usage: Some(TokenUsage {
                     input_tokens: 3,
                     cached_input_tokens: 1,
+                    cache_creation_input_tokens: 0,
                     cache_write_input_tokens: 0,
                     output_tokens: 2,
                     reasoning_output_tokens: 0,
@@ -1457,6 +1459,7 @@ mod tests {
                 token_usage: Some(TokenUsage {
                     input_tokens: 11,
                     cached_input_tokens: 4,
+                    cache_creation_input_tokens: 0,
                     cache_write_input_tokens: 0,
                     output_tokens: 7,
                     reasoning_output_tokens: 3,
