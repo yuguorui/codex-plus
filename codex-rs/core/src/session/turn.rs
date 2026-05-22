@@ -8,6 +8,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::client::ModelClientSession;
+use crate::client::RequestRetryNotifier;
 use crate::client::SamplingOptions;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
@@ -3350,6 +3351,8 @@ async fn try_run_sampling_request(
     let effort = sess
         .reasoning_effort_for_request(&step_context.settings, super::RequestEffortUsage::Sampling)
         .await;
+    let retry_notifier =
+        RequestRetryNotifier::new(sess.get_tx_event(), turn_context.sub_id.clone());
     let sampling_timing_guard = turn_context
         .turn_timing_state
         .begin_sampling(&step_context.session_telemetry);
@@ -3376,6 +3379,7 @@ async fn try_run_sampling_request(
                 },
                 responses_metadata,
                 &inference_trace,
+                Some(retry_notifier.clone()),
             )
             .instrument(trace_span!("stream_request"));
         let send = async {
