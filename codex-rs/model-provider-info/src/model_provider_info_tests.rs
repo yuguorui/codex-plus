@@ -112,6 +112,7 @@ base_url = "http://localhost:11434/v1"
         env_extra_headers: None,
         extra_body: None,
         request_max_retries: None,
+        request_max_retry_delay_ms: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -159,6 +160,7 @@ query_params = { api-version = "2025-04-01-preview" }
         env_extra_headers: None,
         extra_body: None,
         request_max_retries: None,
+        request_max_retry_delay_ms: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -210,6 +212,7 @@ supports_standalone_web_search = true
         env_extra_headers: None,
         extra_body: None,
         request_max_retries: None,
+        request_max_retry_delay_ms: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -568,6 +571,7 @@ fn test_create_amazon_bedrock_provider() {
             env_extra_headers: None,
             extra_body: None,
             request_max_retries: None,
+            request_max_retry_delay_ms: None,
             stream_max_retries: None,
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,
@@ -1303,4 +1307,39 @@ fn cyber_access_program_capability_uses_provider_identity_and_explicit_overrides
             assert_eq!(round_trip, provider);
         }
     }
+}
+
+#[test]
+fn test_request_max_retry_delay_defaults_and_caps() {
+    let default_provider = ModelProviderInfo::default();
+    assert_eq!(
+        default_provider.request_max_retry_delay(),
+        std::time::Duration::from_millis(10_000)
+    );
+
+    let configured_provider = ModelProviderInfo {
+        request_max_retry_delay_ms: Some(999_000),
+        ..ModelProviderInfo::default()
+    };
+    assert_eq!(
+        configured_provider.request_max_retry_delay(),
+        std::time::Duration::from_millis(300_000)
+    );
+}
+
+#[test]
+fn test_retry_429_is_enabled_only_for_non_openai_providers() {
+    let openai = ModelProviderInfo::create_openai_provider(/*base_url*/ None)
+        .to_api_provider(/*auth_mode*/ None)
+        .expect("OpenAI provider should build API provider");
+    assert!(!openai.retry.retry_429);
+
+    let custom = ModelProviderInfo {
+        name: "Custom".to_string(),
+        base_url: Some("https://custom.example/v1".to_string()),
+        ..ModelProviderInfo::default()
+    }
+    .to_api_provider(/*auth_mode*/ None)
+    .expect("custom provider should build API provider");
+    assert!(custom.retry.retry_429);
 }

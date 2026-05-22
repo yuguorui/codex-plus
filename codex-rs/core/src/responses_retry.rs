@@ -141,6 +141,22 @@ pub(crate) async fn handle_response_stream_error(
         }
     };
     let retry_count = retry_state.retries.saturating_add(1);
+    // Custom providers already retry HTTP 429s at the transport layer (`retry_429: !is_openai()`).
+    // Once those HTTP retries are exhausted, do not multiply them across outer stream retries.
+    if !turn_context.provider.info().is_openai()
+        && matches!(
+            err.details(),
+            CodexErrorDetails::RetryLimit(limit) if limit.status == StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        sess.services
+            .thread_extension_data
+            .insert(ExhaustedResponseRetry {
+                turn_id: turn_context.sub_id.clone(),
+                retry_at: err.retry_after().map(RetryAfter::deadline),
+            });
+        return Err(err);
+    }
     let Some(delay) = err.retry_delay(retry_count) else {
         return Err(err);
     };
