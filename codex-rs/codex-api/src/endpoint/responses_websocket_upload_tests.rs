@@ -287,6 +287,7 @@ async fn websocket_waiters_observe_reuse_or_retirement_after_the_active_request(
         client_metadata: None,
         access_programs: None,
         request_country: Default::default(),
+        extra_body: Default::default(),
     };
     let start = |reused| {
         connection.stream_request(
