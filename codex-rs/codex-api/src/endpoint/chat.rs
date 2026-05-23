@@ -48,6 +48,8 @@ pub struct ChatOptions {
     pub extra_headers: HeaderMap,
     pub compression: Compression,
     pub turn_state: Option<Arc<OnceLock<String>>>,
+    /// Provider-configured output-token ceiling; `None` uses [`DEFAULT_CHAT_MAX_COMPLETION_TOKENS`].
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -321,9 +323,10 @@ impl<T: HttpTransport> ChatClient<T> {
             extra_headers,
             compression,
             turn_state,
+            max_output_tokens,
         } = options;
 
-        let mut request_body = chat_body_from_responses_request(request)?;
+        let mut request_body = chat_body_from_responses_request(request, max_output_tokens)?;
         chat_body::finalize_chat_body(
             &mut request_body.body,
             &self.session.provider().extra_body,
@@ -408,6 +411,7 @@ impl<T: HttpTransport> ChatClient<T> {
 
 fn chat_body_from_responses_request(
     request: ResponsesApiRequest,
+    max_output_tokens: Option<u32>,
 ) -> Result<ChatRequestBody, ApiError> {
     let mut tool_names = ChatToolNameMap::new();
     let tools = chat_tools_from_responses_tools(
@@ -425,7 +429,7 @@ fn chat_body_from_responses_request(
         model: request.model,
         messages: chat_messages_from_items(request.input)?,
         stream: true,
-        max_completion_tokens: DEFAULT_CHAT_MAX_COMPLETION_TOKENS,
+        max_completion_tokens: max_output_tokens.unwrap_or(DEFAULT_CHAT_MAX_COMPLETION_TOKENS),
         stream_options: ChatStreamOptions {
             include_usage: true,
         },
@@ -1277,13 +1281,13 @@ mod tests {
     }
 
     fn body_from(request: ResponsesApiRequest) -> Value {
-        chat_body_from_responses_request(request)
+        chat_body_from_responses_request(request, None)
             .expect("chat body should convert")
             .body
     }
 
     fn chat_body_error(input: Vec<ResponseItem>) -> String {
-        match chat_body_from_responses_request(request(input, Vec::new())) {
+        match chat_body_from_responses_request(request(input, Vec::new()), None) {
             Ok(_) => panic!("chat body should fail"),
             Err(ApiError::InvalidRequest { message }) => message,
             Err(err) => panic!("unexpected error: {err}"),
@@ -1550,14 +1554,17 @@ mod tests {
 
     #[test]
     fn marks_custom_tools_in_the_response_name_map() {
-        let request_body = chat_body_from_responses_request(request(
-            Vec::new(),
-            vec![json!({
-                "type": "custom",
-                "name": "exec",
-                "description": "Run JavaScript code."
-            })],
-        ))
+        let request_body = chat_body_from_responses_request(
+            request(
+                Vec::new(),
+                vec![json!({
+                    "type": "custom",
+                    "name": "exec",
+                    "description": "Run JavaScript code."
+                })],
+            ),
+            None,
+        )
         .expect("chat body should convert");
 
         assert_eq!(
@@ -1606,16 +1613,19 @@ mod tests {
 
     #[test]
     fn converts_function_tools() {
-        let request_body = chat_body_from_responses_request(request(
-            Vec::new(),
-            vec![json!({
-                "type": "function",
-                "name": "shell",
-                "description": "run",
-                "strict": false,
-                "parameters": {"type": "object"}
-            })],
-        ))
+        let request_body = chat_body_from_responses_request(
+            request(
+                Vec::new(),
+                vec![json!({
+                    "type": "function",
+                    "name": "shell",
+                    "description": "run",
+                    "strict": false,
+                    "parameters": {"type": "object"}
+                })],
+            ),
+            None,
+        )
         .expect("chat body should convert");
         let body = request_body.body;
 
@@ -1645,21 +1655,24 @@ mod tests {
 
     #[test]
     fn converts_namespace_tools_with_reversible_chat_names() {
-        let request_body = chat_body_from_responses_request(request(
-            Vec::new(),
-            vec![json!({
-                "type": "namespace",
-                "name": "mcp__calendar__",
-                "description": "calendar tools",
-                "tools": [{
-                    "type": "function",
-                    "name": "lookup_order",
-                    "description": "lookup",
-                    "strict": false,
-                    "parameters": {"type": "object"}
-                }]
-            })],
-        ))
+        let request_body = chat_body_from_responses_request(
+            request(
+                Vec::new(),
+                vec![json!({
+                    "type": "namespace",
+                    "name": "mcp__calendar__",
+                    "description": "calendar tools",
+                    "tools": [{
+                        "type": "function",
+                        "name": "lookup_order",
+                        "description": "lookup",
+                        "strict": false,
+                        "parameters": {"type": "object"}
+                    }]
+                })],
+            ),
+            None,
+        )
         .expect("chat body should convert");
         let body = request_body.body;
 
@@ -2302,7 +2315,7 @@ mod tests {
         let mut request = request_with_effort(ReasoningEffort::High);
         request.extra_body =
             HashMap::from([(chat_body::REASONING_EFFORT_KEY.to_string(), json!("xhigh"))]);
-        let mut request_body = chat_body_from_responses_request(request).unwrap();
+        let mut request_body = chat_body_from_responses_request(request, None).unwrap();
 
         chat_body::finalize_chat_body(
             &mut request_body.body,
@@ -2323,7 +2336,7 @@ mod tests {
         let mut request = request_with_effort(ReasoningEffort::High);
         request.extra_body =
             HashMap::from([(chat_body::THINKING_BUDGET_KEY.to_string(), json!(262_144))]);
-        let mut request_body = chat_body_from_responses_request(request).unwrap();
+        let mut request_body = chat_body_from_responses_request(request, None).unwrap();
 
         chat_body::finalize_chat_body(
             &mut request_body.body,
@@ -3401,6 +3414,22 @@ mod tests {
             ])
         );
     }
+    #[test]
+    fn max_output_tokens_option_overrides_default_chat_cap() {
+        let body = chat_body_from_responses_request(request(Vec::new(), Vec::new()), Some(8192))
+            .expect("chat body should convert")
+            .body;
+        assert_eq!(body["max_completion_tokens"], 8192);
+    }
+
+    #[test]
+    fn max_output_tokens_option_overrides_default_chat_cap() {
+        let body = chat_body_from_responses_request(request(Vec::new(), Vec::new()), Some(8192))
+            .expect("chat body should convert")
+            .body;
+        assert_eq!(body["max_completion_tokens"], 8192);
+    }
+
     #[test]
     fn flushes_tool_output_images_before_next_reasoning_and_tool_call() {
         let body = body_from(request(
