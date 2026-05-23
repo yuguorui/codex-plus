@@ -163,6 +163,7 @@ async fn models_client_hits_models_endpoint() {
             effective_context_window_percent: 95,
             experimental_supported_tools: Vec::new(),
             input_modalities: default_input_modalities(),
+            extra_body: None,
             supports_search_tool: false,
             deferred_message_user_tools: true,
             supports_experimental_context: false,
