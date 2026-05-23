@@ -40,6 +40,7 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::map::Map as JsonMap;
+use std::collections::HashMap;
 use std::future::Future;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -492,6 +493,7 @@ pub struct ResponsesWebsocketConnection {
     server_model: Option<String>,
     uses_url_host: bool,
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+    provider_extra_body: HashMap<String, Value>,
 }
 
 impl std::fmt::Debug for ResponsesWebsocketConnection {
@@ -527,6 +529,7 @@ impl ResponsesWebsocketConnection {
             uses_url_host,
             telemetry,
             routing_affinity,
+            provider_extra_body: HashMap::new(),
         }
     }
 
@@ -576,7 +579,7 @@ impl ResponsesWebsocketConnection {
         let idle_timeout = self.idle_timeout;
         let server_reasoning_included = self.server_reasoning_included;
         let telemetry = self.telemetry.clone();
-        let request_text = serialize_websocket_request(&request)?;
+        let request_text = serialize_websocket_request(&request, &self.provider_extra_body)?;
         let ResponsesWsRequest::ResponseCreate(ws_request) = &request;
         let client_metadata = ws_request.client_metadata.as_ref();
         // An upgrade header predates response.create. A marked retry must get
@@ -777,14 +780,17 @@ impl ResponsesWebsocketClient {
     ) -> Result<ResponsesWebsocketConnection, ApiError> {
         let connector = WebSocketConnector::new(http_client_factory)
             .map_err(|err| ApiError::Stream(format!("failed to configure websocket TLS: {err}")))?;
-        self.connect_with_connector(
-            &connector,
-            extra_headers,
-            default_headers,
-            turn_state,
-            telemetry,
-        )
-        .await
+        let mut connection = self
+            .connect_with_connector(
+                &connector,
+                extra_headers,
+                default_headers,
+                turn_state,
+                telemetry,
+            )
+            .await?;
+        connection.provider_extra_body = self.provider.extra_body.clone();
+        Ok(connection)
     }
 
     /// Opens a WebSocket connection long enough to validate the upgrade response.
@@ -1459,8 +1465,20 @@ fn safety_buffering_for_event(
     event.safety_buffering(treatment)
 }
 
-fn serialize_websocket_request(request: &ResponsesWsRequest<'_>) -> Result<String, ApiError> {
-    serde_json::to_string(request)
+fn serialize_websocket_request(
+    request: &ResponsesWsRequest<'_>,
+    provider_extra_body: &HashMap<String, Value>,
+) -> Result<String, ApiError> {
+    let ResponsesWsRequest::ResponseCreate(ws_request) = request;
+    if provider_extra_body.is_empty() && ws_request.extra_body.is_empty() {
+        return serde_json::to_string(request)
+            .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")));
+    }
+    let mut body = serde_json::to_value(request)
+        .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
+    crate::extra_body::merge_extra_body(&mut body, provider_extra_body);
+    crate::extra_body::merge_extra_body(&mut body, &ws_request.extra_body);
+    serde_json::to_string(&body)
         .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))
 }
 
@@ -1568,6 +1586,7 @@ mod tests {
                 "traceparent".to_string(),
                 "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01".to_string(),
             )])),
+            extra_body: HashMap::new(),
         };
         let request = ResponsesWsRequest::ResponseCreate(ResponseCreateWsRequest {
             previous_response_id: Some("resp-1".to_string()),
@@ -1584,8 +1603,8 @@ mod tests {
         expected_payload["type"] = json!("response.create");
         expected_payload["previous_response_id"] = json!("resp-1");
         expected_payload["generate"] = json!(false);
-        let request_text =
-            serialize_websocket_request(&request).expect("serialize websocket request");
+        let request_text = serialize_websocket_request(&request, &HashMap::new())
+            .expect("serialize websocket request");
         assert!(request_text.starts_with(
             r#"{"type":"response.create","model":"gpt-test","stream":true,"service_tier":"priority","previous_response_id":"resp-1","input":"#
         ));
@@ -1597,6 +1616,62 @@ mod tests {
             expected_country.as_ref()
         );
         assert_eq!(wire_payload, expected_payload);
+    }
+
+    #[test]
+    fn websocket_request_merges_provider_and_model_extra_body_with_null_removal() {
+        let api_request = ResponsesApiRequest {
+            request_country: Default::default(),
+            model: "gpt-test".to_string(),
+            input: Vec::new(),
+            tools: None,
+            tool_choice: "auto".to_string(),
+            parallel_tool_calls: true,
+            reasoning: Some(crate::Reasoning {
+                effort: Some(codex_protocol::openai_models::ReasoningEffort::High),
+                summary: None,
+                context: None,
+            }),
+            store: false,
+            stream: true,
+            stream_options: None,
+            include: vec!["reasoning.encrypted_content".to_string()],
+            service_tier: Some("priority".to_string()),
+            prompt_cache_key: None,
+            prompt_cache_options: None,
+            text: None,
+            access_programs: None,
+            client_metadata: None,
+            extra_body: HashMap::from([
+                ("service_tier".to_string(), json!("flex")),
+                ("include".to_string(), json!(null)),
+                ("provider_only".to_string(), json!(null)),
+                ("nested".to_string(), json!({"drop": null, "model": 2})),
+            ]),
+        };
+        let provider_extra_body = HashMap::from([
+            ("provider_only".to_string(), json!("removed-by-model")),
+            ("provider_kept".to_string(), json!(true)),
+            ("nested".to_string(), json!({"keep": 1, "drop": "gone"})),
+        ]);
+        let request =
+            ResponsesWsRequest::ResponseCreate(ResponseCreateWsRequest::from(&api_request));
+        let request_text = serialize_websocket_request(&request, &provider_extra_body)
+            .expect("serialize websocket request");
+
+        assert_eq!(
+            request_text.matches("\"service_tier\":").count(),
+            1,
+            "overlapping extra_body key must not produce duplicate JSON keys: {request_text}"
+        );
+        let wire_payload =
+            serde_json::from_str::<Value>(&request_text).expect("parse websocket request");
+        assert_eq!(wire_payload["type"], json!("response.create"));
+        assert_eq!(wire_payload["service_tier"], json!("flex"));
+        assert_eq!(wire_payload["provider_kept"], json!(true));
+        assert_eq!(wire_payload["nested"], json!({"keep": 1, "model": 2}));
+        assert_eq!(wire_payload.get("include"), None);
+        assert_eq!(wire_payload.get("provider_only"), None);
     }
 
     #[test]
