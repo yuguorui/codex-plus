@@ -137,6 +137,7 @@ pub fn model_info_from_slug(slug: &str) -> ModelInfo {
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
+        extra_body: None,
         supports_search_tool: false,
         deferred_message_user_tools: false,
         defer_environment_context: false,
