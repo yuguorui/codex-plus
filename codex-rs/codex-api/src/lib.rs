@@ -4,6 +4,7 @@ pub(crate) mod common;
 pub(crate) mod endpoint;
 mod engine_timing;
 pub(crate) mod error;
+pub(crate) mod extra_body;
 pub(crate) mod files;
 pub use engine_timing::ResponseEngineDurations;
 pub use engine_timing::ResponseEngineTiming;
