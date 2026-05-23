@@ -23,6 +23,10 @@ pub struct ModelProviderCapabilities {
     #[serde(skip)]
     #[schemars(skip)]
     pub tool_search_fallback: bool,
+    /// Output-token ceiling for wires that require an explicit cap, such as the
+    /// Anthropic Messages `max_tokens` field. Set this to the model's maximum
+    /// output when it is below the wire default; omission keeps the wire default.
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Remote context-compaction protocols supported by a model provider.
