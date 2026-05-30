@@ -1035,7 +1035,7 @@ impl ModelClient {
             if let Some(gateway) = &info.gateway_oauth
                 && (gateway.openai_delivery().is_some() || info.usage_url.is_some())
                 && info
-                    .base_url
+                    .resolved_base_url()
                     .as_deref()
                     .and_then(|base_url| url::Url::parse(base_url).ok())
                     .is_none_or(|gateway_url| gateway_url.origin() != url.origin())
@@ -1051,11 +1051,12 @@ impl ModelClient {
                 ));
             }
             info.base_url = Some(url.to_string());
+            info.env_base_url = None;
         }
         // The temporary OpenAI provider used for voice cannot have a custom usage endpoint.
         info.usage_url = None;
         if info
-            .base_url
+            .resolved_base_url()
             .as_deref()
             .is_none_or(codex_runtime_agent_instance::is_openai_api_url)
         {

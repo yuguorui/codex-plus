@@ -309,7 +309,7 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
     fn runtime_base_url(
         &self,
     ) -> ModelProviderFuture<'_, codex_protocol::error::Result<Option<String>>> {
-        Box::pin(async { Ok(self.info().base_url.clone()) })
+        Box::pin(async { Ok(self.info().resolved_base_url()) })
     }
 
     /// Returns the auth provider used to attach request credentials.
@@ -431,7 +431,7 @@ pub fn resolve_api_provider(
     auth: Option<&CodexAuth>,
 ) -> codex_protocol::error::Result<Provider> {
     let mut provider = info.to_api_provider(auth.map(CodexAuth::auth_mode))?;
-    if info.base_url.is_none() && uses_fedramp_api_key(auth, info)? {
+    if info.resolved_base_url().is_none() && uses_fedramp_api_key(auth, info)? {
         provider.base_url = FEDRAMP_API_BASE_URL.to_string();
     }
     Ok(provider)
@@ -532,13 +532,14 @@ impl ConfiguredModelProvider {
                 })
             })
         };
-        let inference_runtime_auth = runtime_for_destination(info.base_url.as_deref());
+        let resolved_base_url = info.resolved_base_url();
+        let inference_runtime_auth = runtime_for_destination(resolved_base_url.as_deref());
         // Catalog overrides are absolute URLs and can have a different origin from inference.
         let catalog_runtime_auth = runtime_for_destination(
             info.model_catalog_url
                 .as_deref()
                 .map(String::as_str)
-                .or(info.base_url.as_deref()),
+                .or(resolved_base_url.as_deref()),
         );
         Self {
             info,
@@ -558,7 +559,7 @@ impl ConfiguredModelProvider {
             self.auth_manager.clone(),
             self.runtime_auth.clone(),
             scope,
-            self.info.base_url.clone(),
+            self.info.resolved_base_url(),
         )
         .await?;
         self.compose_auth(resolved).await

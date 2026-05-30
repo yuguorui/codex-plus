@@ -4781,7 +4781,10 @@ impl Config {
             )?;
         } else {
             let use_guardian = model_provider_id == OPENAI_PROVIDER_ID
-                && model_provider.base_url.as_deref().is_none_or(codex_http_client::is_openai_api_url)
+                && model_provider
+                    .resolved_base_url()
+                    .as_deref()
+                    .is_none_or(codex_http_client::is_openai_api_url)
                 && features.enabled(Feature::GuardianApproval)
                 && crate::guardian::routes_approval_policy_to_guardian(
                     constrained_approval_policy.value(),
