@@ -92,7 +92,7 @@ fn supports_gateway_catalog(info: &ModelProviderInfo) -> bool {
         return false;
     }
     let Some(base) = info
-        .base_url
+        .resolved_base_url()
         .as_deref()
         .and_then(|url| codex_http_client::validate_endpoint_url(url, "base_url").ok())
     else {
@@ -176,7 +176,7 @@ impl OpenAiModelsEndpoint {
     fn is_default_openai_route(&self) -> bool {
         let info = &self.provider_info;
         info.is_openai()
-            && info.base_url.as_deref().is_none_or(|base_url| {
+            && info.resolved_base_url().as_deref().is_none_or(|base_url| {
                 url::Url::parse(base_url)
                     .is_ok_and(|url| url.as_str().trim_end_matches('/') == CHATGPT_CODEX_BASE_URL)
             })
@@ -218,9 +218,8 @@ impl OpenAiModelsEndpoint {
             self.provider_info
                 .model_catalog_url
                 .as_deref()
-                .map(String::as_str)
-                .or(self.provider_info.base_url.as_deref())
-                .map(str::to_owned),
+                .cloned()
+                .or_else(|| self.provider_info.resolved_base_url()),
         )
         .await?;
         let auth = resolved.credential.clone();
@@ -242,7 +241,7 @@ impl OpenAiModelsEndpoint {
         let mut api_provider = resolve_api_provider(&self.provider_info, auth.as_ref())?;
         if (auth.as_ref().is_some_and(CodexAuth::is_api_key_auth) || self.has_provider_api_key())
             && self.supports_api_key_models()
-            && self.provider_info.base_url.is_none()
+            && self.provider_info.resolved_base_url().is_none()
             && self.provider_info.model_catalog_url.is_none()
         {
             // Codex metadata is served by the Codex backend, not the public /v1/models API.
@@ -405,7 +404,7 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
 
     fn supports_api_key_models(&self) -> bool {
         is_provider_catalog(&self.provider_info)
-            || (self.provider_info.is_openai() && self.provider_info.base_url.is_none())
+            || (self.provider_info.is_openai() && self.provider_info.resolved_base_url().is_none())
     }
 
     fn has_provider_api_key(&self) -> bool {
