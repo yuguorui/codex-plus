@@ -300,6 +300,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
             model_catalog_url: None,
             usage_url: None,
+            env_base_url: None,
             env_key: None,
             env_key_auth: None,
             env_key_instructions: None,
