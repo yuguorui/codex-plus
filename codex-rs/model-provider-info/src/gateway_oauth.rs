@@ -217,10 +217,9 @@ impl GatewayOAuthConfig {
             return Err("provider gateway_oauth cannot be combined with AWS authentication".into());
         }
         let base_url = provider
-            .base_url
-            .as_deref()
+            .resolved_base_url()
             .ok_or("gateway_oauth requires base_url")?;
-        let gateway = validate_endpoint_url(base_url, "base_url")?;
+        let gateway = validate_endpoint_url(&base_url, "base_url")?;
         match self {
             Self::Export {
                 credential_export, ..
