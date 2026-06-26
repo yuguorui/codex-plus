@@ -43,7 +43,7 @@ async fn http_policy_capacity_preserves_retry_advice_and_terminal_behavior() {
                 (
                     error.to_codex_protocol_error(),
                     error.retry_after(),
-                    error.retry_delay(/*retry_count*/ 1)
+                    error.server_retry_delay()
                 ),
                 (
                     expected.clone(),
@@ -51,6 +51,19 @@ async fn http_policy_capacity_preserves_retry_advice_and_terminal_behavior() {
                     advice.map(|_| Duration::from_secs(3))
                 )
             );
+            if expected == CodexErrorInfo::PolicyCapacityUnavailable {
+                assert_eq!(
+                    error.retry_delay(/*retry_count*/ 1),
+                    advice.map(|_| Duration::from_secs(3))
+                );
+            } else if advice.is_some() {
+                assert_eq!(
+                    error.retry_delay(/*retry_count*/ 1),
+                    Some(Duration::from_secs(3))
+                );
+            } else {
+                assert!(error.retry_delay(/*retry_count*/ 1).is_some());
+            }
         }
     }
 }
@@ -179,7 +192,7 @@ fn map_http_error_classifies_provider_codes() {
             503,
             "server_is_overloaded",
             CodexErrorInfo::ServerOverloaded,
-            false,
+            true,
         ),
         (503, "slow_down", CodexErrorInfo::RateLimitExceeded, true),
         (
