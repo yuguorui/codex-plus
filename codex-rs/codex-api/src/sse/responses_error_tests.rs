@@ -338,7 +338,7 @@ async fn policy_capacity_classification_preserves_overload_retry_behavior() {
             assert_eq!(
                 (
                     error.to_codex_protocol_error(),
-                    error.retry_delay(/*retry_count*/ 1),
+                    error.server_retry_delay(),
                     error.to_string()
                 ),
                 (
@@ -352,6 +352,19 @@ async fn policy_capacity_classification_preserves_overload_retry_behavior() {
                     .to_string()
                 )
             );
+            if expected == CodexErrorInfo::PolicyCapacityUnavailable {
+                assert_eq!(
+                    error.retry_delay(/*retry_count*/ 1),
+                    retry_after.map(|_| Duration::from_secs(3))
+                );
+            } else if retry_after.is_some() {
+                assert_eq!(
+                    error.retry_delay(/*retry_count*/ 1),
+                    Some(Duration::from_secs(3))
+                );
+            } else {
+                assert!(error.retry_delay(/*retry_count*/ 1).is_some());
+            }
         }
     }
 }
@@ -702,7 +715,18 @@ async fn overload_advice_survives_keep_open_sse_in_both_event_forms() {
             for event in error_forms(detail) {
                 let error = map_api_error(keep_open_error(event).await);
                 assert_eq!(error.to_codex_protocol_error(), expected);
-                assert_eq!(error.retry_delay(/*retry_count*/ 1), delay, "{code}");
+                assert_eq!(error.server_retry_delay(), delay, "{code}");
+                if expected == CodexErrorInfo::PolicyCapacityUnavailable {
+                    assert_eq!(error.retry_delay(/*retry_count*/ 1), delay, "{code}");
+                } else if let Some(expected_delay) = delay {
+                    assert_eq!(
+                        error.retry_delay(/*retry_count*/ 1),
+                        Some(expected_delay),
+                        "{code}"
+                    );
+                } else {
+                    assert!(error.retry_delay(/*retry_count*/ 1).is_some(), "{code}");
+                }
             }
         }
         let event = json!({"type": "error", "headers": {"Retry-After": "9"}, "error": {"code": code, "headers": {"Retry-After": "3"}}});
