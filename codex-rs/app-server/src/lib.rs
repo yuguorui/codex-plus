@@ -173,6 +173,7 @@ pub use crate::transport::verified_local_daemon_socket;
 
 const LOG_FORMAT_ENV_VAR: &str = "LOG_FORMAT";
 const OTEL_SERVICE_NAME: &str = "codex-app-server";
+pub const CODEX_APP_SERVER_VERSION: &str = env!("CODEX_CLI_DISPLAY_VERSION");
 #[cfg(debug_assertions)]
 const TEST_USER_CONFIG_FILE_ENV_VAR: &str = "CODEX_APP_SERVER_TEST_USER_CONFIG_FILE";
 
@@ -669,7 +670,7 @@ pub async fn run_main_with_transport_options(
 
     let otel = codex_core::otel_init::build_provider(
         &config,
-        env!("CARGO_PKG_VERSION"),
+        CODEX_APP_SERVER_VERSION,
         Some(OTEL_SERVICE_NAME),
         default_analytics_enabled,
     )
