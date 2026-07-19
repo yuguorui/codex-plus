@@ -228,7 +228,7 @@ fn file_paths_for_action(action: &ApplyPatchAction) -> Vec<PathUri> {
     keys
 }
 
-fn write_permissions_for_paths(
+pub(super) fn write_permissions_for_paths(
     file_paths: &[PathUri],
     matching: &PatchPolicyMatcher<'_>,
 ) -> io::Result<Option<AdditionalPermissionProfile>> {
@@ -717,7 +717,7 @@ async fn execute_prepared_patch(
     tracker: Option<&SharedTurnDiffTracker>,
     tool_ctx: ToolCtx,
 ) -> Result<String, FunctionCallError> {
-    let emitter = ToolEmitter::apply_patch_for_environment(
+    let emitter = ToolEmitter::file_change_for_environment(
         request.changes.as_ref().clone(),
         matches!(
             request.exec_approval_requirement,
