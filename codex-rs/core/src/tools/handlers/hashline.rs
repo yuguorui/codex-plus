@@ -1,31 +1,55 @@
+use codex_apply_patch::AppliedPatchDelta;
 use codex_exec_server::FileSystemSandboxContext;
+use codex_exec_server::GetMetadataOptions;
+use codex_exec_server::ReadFileOptions;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::protocol::ExecCommandSource;
-use codex_protocol::protocol::FileChange;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_sandboxing::policy_transforms::effective_file_system_sandbox_policy;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
-use similar::TextDiff;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::function_tool::FunctionCallError;
+use crate::safety::PatchSandboxRoute;
+use crate::safety::assess_file_write_safety;
+use crate::sandboxing::SandboxPermissions;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::FunctionToolOutput;
+use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
+use crate::tools::handlers::ToolEnvironmentArgs;
+use crate::tools::handlers::apply_granted_turn_permissions;
+use crate::tools::handlers::apply_patch::write_permissions_for_paths;
+use crate::tools::handlers::file_change_event::FileChangeEvent;
+use crate::tools::handlers::file_change_event::file_change_event;
+use crate::tools::handlers::file_change_event::path_event_key;
+use crate::tools::handlers::file_edit::edit_approval_patch_text;
+use crate::tools::handlers::file_edit::edit_approval_requirement;
+use crate::tools::handlers::file_edit::ensure_turn_diff_display_roots;
+use crate::tools::handlers::file_path::resolve_tool_path;
+use crate::tools::handlers::file_system_sandbox_policy_context_for_cwd;
+use crate::tools::handlers::function_tool_environment;
 use crate::tools::handlers::hashline_spec::HashlineToolOptions;
 use crate::tools::handlers::hashline_spec::create_hashline_tool;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::verified_file_write::FileWriteCommitState;
 use crate::tools::hook_names::HookToolName;
+use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PreToolUsePayload;
+use crate::tools::runtimes::file_edit::FileEditRequest;
+use crate::tools::runtimes::file_edit::FileEditRuntime;
+use crate::tools::sandboxing::ExecApprovalRequirement;
+use crate::tools::sandboxing::ToolCtx;
+use crate::windows_sandbox::windows_sandbox_level_for_legacy_checks;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -34,6 +58,7 @@ const DEFAULT_CONTEXT_LINES: usize = 2;
 const FUZZY_RELOCATE_RADIUS: usize = 3;
 const MAX_READ_LINES: usize = 500;
 const MAX_FORMATTED_LINE_CHARS: usize = 4000;
+const MAX_HASHLINE_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct HashlineHandler {
     options: HashlineToolOptions,
@@ -88,6 +113,11 @@ struct Document {
     trailing_newline: bool,
 }
 
+struct LoadedDocument {
+    document: Document,
+    original: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Anchor {
     Hash(LineHash),
@@ -133,10 +163,13 @@ impl HashlineHandler {
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let ToolInvocation {
+            environments,
             session,
             step_context,
+            cancellation_token,
             tracker,
             call_id,
+            tool_name: invocation_tool_name,
             payload,
             ..
         } = invocation;
@@ -147,15 +180,27 @@ impl HashlineHandler {
             ));
         };
         let args: HashlineArgs = parse_arguments(&arguments)?;
-        let turn_environment = step_context
-            .environments
-            .resolve_env(args.environment_id.as_deref())?;
+        let turn_environment = match &environments {
+            ToolEnvironments::Arguments(envs) if let [(_, env)] = envs.as_slice() => env.as_ref(),
+            ToolEnvironments::All => step_context
+                .environments
+                .resolve_env(args.environment_id.as_deref())?,
+            _ => {
+                return Err(FunctionCallError::Fatal(
+                    "expected one executor for this call".to_string(),
+                ));
+            }
+        };
         let cwd = turn_environment.cwd();
-        let path = resolve_hashline_path(cwd, &args.path)?;
-        let sandbox = turn.file_system_sandbox_context(
+        let path = resolve_tool_path("fuzz_view_edit", "path", cwd, &args.path)?;
+        let read_permissions = apply_granted_turn_permissions(
+            step_context.as_ref(),
+            turn_environment,
+            cwd,
+            SandboxPermissions::UseDefault,
             /*additional_permissions*/ None,
-            /*environment*/ turn_environment,
         );
+        let sandbox = turn_environment.sandbox_context(read_permissions.additional_permissions);
 
         let output = match args.action {
             HashlineAction::Read => {
@@ -163,15 +208,17 @@ impl HashlineHandler {
                 let event_ctx = ToolEventCtx::new(
                     session.as_ref(),
                     turn.as_ref(),
-                    turn.model_info(),
+                    &step_context.settings.model_info,
                     &call_id,
                     None,
                 );
                 emitter.begin(event_ctx).await;
                 let result = match read_document(turn_environment, &path, Some(&sandbox)).await {
-                    Ok(doc) => {
-                        read_output(&doc, args.anchor.as_deref(), context_lines(args.context))
-                    }
+                    Ok(loaded) => read_output(
+                        &loaded.document,
+                        args.anchor.as_deref(),
+                        context_lines(args.context),
+                    ),
                     Err(error) => Err(error),
                 };
                 match result {
@@ -179,7 +226,7 @@ impl HashlineHandler {
                         let event_ctx = ToolEventCtx::new(
                             session.as_ref(),
                             turn.as_ref(),
-                            turn.model_info(),
+                            &step_context.settings.model_info,
                             &call_id,
                             None,
                         );
@@ -196,7 +243,7 @@ impl HashlineHandler {
                         let event_ctx = ToolEventCtx::new(
                             session.as_ref(),
                             turn.as_ref(),
-                            turn.model_info(),
+                            &step_context.settings.model_info,
                             &call_id,
                             None,
                         );
@@ -212,74 +259,181 @@ impl HashlineHandler {
                 }
             }
             HashlineAction::Edit | HashlineAction::Insert | HashlineAction::Delete => {
-                let mut doc = read_document(turn_environment, &path, Some(&sandbox)).await?;
-                let before = doc.render();
+                let LoadedDocument {
+                    document: mut doc,
+                    original,
+                } = read_document(turn_environment, &path, Some(&sandbox)).await?;
                 let content = args.content.as_deref();
                 let changed = apply_mutation(&mut doc, &args, content)?;
                 let after = doc.render();
-                if before == after {
+                if original == after {
                     mutation_output(changed, &doc, context_lines(args.context), None)
                 } else {
-                    let unified_diff = hashline_unified_diff(&before, &after);
-                    let changes = HashMap::from([(
-                        path_event_key(&path),
-                        FileChange::Update {
-                            unified_diff,
-                            move_path: None,
-                        },
-                    )]);
-                    let emitter = ToolEmitter::apply_patch_for_environment(
-                        changes,
-                        /*auto_approved*/ true,
-                        turn_environment.environment_id.clone(),
+                    let FileChangeEvent { changes, delta } = file_change_event(
+                        &path,
+                        Some(&original),
+                        &after,
+                        /*context_radius*/ 1,
+                    );
+                    let cwd = turn_environment.cwd().clone();
+                    let approval_sandbox =
+                        turn_environment.sandbox_context(/*additional_permissions*/ None);
+                    let policy_context =
+                        file_system_sandbox_policy_context_for_cwd(&approval_sandbox, &cwd);
+                    let sandbox_route = if turn_environment.environment().is_remote() {
+                        PatchSandboxRoute::ExecutorManaged
+                    } else {
+                        PatchSandboxRoute::Platform(windows_sandbox_level_for_legacy_checks(
+                            turn_environment.config().windows_sandbox_type,
+                            turn_environment.config().windows_sandbox_level,
+                        ))
+                    };
+                    let environment_id = turn_environment.selection.environment_id.clone();
+                    let granted_permissions =
+                        step_context.turn.granted_permissions(&environment_id);
+                    let base_file_system_sandbox_policy = turn_environment
+                        .permission_profile()
+                        .file_system_sandbox_policy();
+                    let file_system_sandbox_policy = effective_file_system_sandbox_policy(
+                        &base_file_system_sandbox_policy,
+                        granted_permissions.as_ref(),
+                    );
+                    let matching = sandbox_route
+                        .prepare_matching(&file_system_sandbox_policy, &policy_context)
+                        .map_err(|error| {
+                            FunctionCallError::RespondToModel(format!(
+                                "failed to prepare fuzz_view_edit permissions: {error}"
+                            ))
+                        })?;
+                    let safety = assess_file_write_safety(
+                        &path,
+                        step_context.settings.approval_policy(),
+                        turn_environment.permission_profile(),
+                        &matching,
+                    )
+                    .map_err(|error| {
+                        FunctionCallError::RespondToModel(format!(
+                            "failed to check fuzz_view_edit permissions: {error}"
+                        ))
+                    })?;
+                    let exec_approval_requirement =
+                        edit_approval_requirement(safety, "fuzz_view_edit")?;
+                    let additional_permissions =
+                        write_permissions_for_paths(std::slice::from_ref(&path), &matching)
+                            .map_err(|error| {
+                                FunctionCallError::RespondToModel(format!(
+                                    "failed to check fuzz_view_edit permissions: {error}"
+                                ))
+                            })?;
+                    let effective_permissions = apply_granted_turn_permissions(
+                        step_context.as_ref(),
+                        turn_environment,
+                        &cwd,
+                        SandboxPermissions::UseDefault,
+                        additional_permissions,
+                    );
+                    let approval_patch = edit_approval_patch_text(&path, &changes);
+                    ensure_turn_diff_display_roots(
+                        step_context.as_ref(),
+                        &tracker,
+                        &environment_id,
+                        &cancellation_token,
+                    )
+                    .await?;
+                    let emitter = ToolEmitter::file_change_for_environment(
+                        changes.clone(),
+                        matches!(
+                            exec_approval_requirement,
+                            ExecApprovalRequirement::Skip { .. }
+                        ),
+                        environment_id,
+                        cwd.clone(),
+                    );
+                    let changes = Arc::new(
+                        changes
+                            .into_iter()
+                            .map(|(path, change)| (path.to_string_lossy().into_owned(), change))
+                            .collect(),
                     );
                     let event_ctx = ToolEventCtx::new(
                         session.as_ref(),
                         turn.as_ref(),
-                        turn.model_info(),
+                        &step_context.settings.model_info,
                         &call_id,
                         Some(&tracker),
                     );
                     emitter.begin(event_ctx).await;
-                    let fs = turn_environment.environment.get_filesystem();
-                    if let Err(error) = fs
-                        .write_file(&path, after.into_bytes(), Some(&sandbox))
-                        .await
-                    {
-                        let message = format!(
-                            "fuzz_view_edit failed to write `{}`: {error}",
-                            path_display(&path)
-                        );
-                        let event_ctx = ToolEventCtx::new(
-                            session.as_ref(),
-                            turn.as_ref(),
-                            turn.model_info(),
-                            &call_id,
-                            Some(&tracker),
-                        );
-                        emitter
-                            .finish(
-                                event_ctx,
-                                Ok(hashline_output(1, String::new(), message.clone())),
-                                None,
-                            )
-                            .await?;
-                        return Err(FunctionCallError::RespondToModel(message));
-                    }
+
+                    let request = FileEditRequest {
+                        turn_environment: turn_environment.clone(),
+                        tool_name: "fuzz_view_edit",
+                        path: path.clone(),
+                        path_summary: path_display(&path),
+                        cwd,
+                        expected: Some(original.into_bytes()),
+                        updated: after.into_bytes(),
+                        changes,
+                        approval_patch,
+                        exec_approval_requirement,
+                        additional_permissions: effective_permissions.additional_permissions,
+                        permissions_preapproved: effective_permissions.permissions_preapproved,
+                    };
+                    let tool_ctx = ToolCtx {
+                        session: session.clone(),
+                        step_context: step_context.clone(),
+                        cancellation_token,
+                        call_id: call_id.to_string(),
+                        tool_name: invocation_tool_name,
+                    };
+                    let mut orchestrator = ToolOrchestrator::new();
+                    let mut runtime = FileEditRuntime::new();
+                    let result = orchestrator.run(&mut runtime, &request, &tool_ctx).await;
                     let event_ctx = ToolEventCtx::new(
                         session.as_ref(),
                         turn.as_ref(),
-                        turn.model_info(),
+                        &step_context.settings.model_info,
                         &call_id,
                         Some(&tracker),
                     );
-                    emitter
-                        .finish(
-                            event_ctx,
-                            Ok(hashline_output(0, String::new(), String::new())),
-                            None,
-                        )
-                        .await?;
+                    match result {
+                        Ok(_) => {
+                            emitter
+                                .finish(
+                                    event_ctx,
+                                    Ok(hashline_output(0, String::new(), String::new())),
+                                    delta.as_ref(),
+                                )
+                                .await?;
+                        }
+                        Err(error) => {
+                            if let Some(failure) = runtime.take_failure_for_error(&error) {
+                                let empty_delta = AppliedPatchDelta::default();
+                                let applied_delta = match failure.commit_state {
+                                    FileWriteCommitState::NotCommitted => Some(&empty_delta),
+                                    FileWriteCommitState::Committed => delta.as_ref(),
+                                    FileWriteCommitState::Unknown => None,
+                                };
+                                let _ = emitter
+                                    .finish(
+                                        event_ctx,
+                                        Ok(hashline_output(
+                                            1,
+                                            String::new(),
+                                            failure.message.clone(),
+                                        )),
+                                        applied_delta,
+                                    )
+                                    .await;
+                                return Err(FunctionCallError::RespondToModel(failure.message));
+                            }
+                            return match emitter.finish(event_ctx, Err(error), None).await {
+                                Err(model_error) => Err(model_error),
+                                Ok(_) => Err(FunctionCallError::RespondToModel(
+                                    "fuzz_view_edit approval did not produce a result".to_string(),
+                                )),
+                            };
+                        }
+                    }
                     mutation_output(changed, &doc, context_lines(args.context), Some(&path))
                 }
             }
@@ -293,6 +447,13 @@ impl HashlineHandler {
 }
 
 impl CoreToolRuntime for HashlineHandler {
+    fn environments_for_input(
+        &self,
+        invocation: &ToolInvocation,
+    ) -> Result<ToolEnvironments, FunctionCallError> {
+        function_tool_environment(invocation, |args: ToolEnvironmentArgs| args.environment_id)
+    }
+
     fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
         let ToolPayload::Function { arguments } = &invocation.payload else {
             return None;
@@ -336,62 +497,60 @@ async fn read_document(
     turn_environment: &TurnEnvironment,
     path: &PathUri,
     sandbox: Option<&FileSystemSandboxContext>,
-) -> Result<Document, FunctionCallError> {
-    let fs = turn_environment.environment.get_filesystem();
-    let bytes = fs.read_file(path, sandbox).await.map_err(|error| {
-        FunctionCallError::RespondToModel(format!(
-            "fuzz_view_edit failed to read `{}`: {error}",
-            path_display(path)
-        ))
-    })?;
+) -> Result<LoadedDocument, FunctionCallError> {
+    let fs = turn_environment.environment().get_filesystem();
+    match fs
+        .get_metadata(path, GetMetadataOptions::default(), sandbox)
+        .await
+    {
+        Ok(metadata) => {
+            if metadata.size > MAX_HASHLINE_FILE_SIZE {
+                return Err(FunctionCallError::RespondToModel(format!(
+                    "fuzz_view_edit file `{}` is too large ({} bytes); maximum supported size is {MAX_HASHLINE_FILE_SIZE} bytes",
+                    path_display(path),
+                    metadata.size
+                )));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+        Err(error) => {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "fuzz_view_edit failed to read `{}`: {error}",
+                path_display(path)
+            )));
+        }
+    }
+    let bytes = fs
+        .read_file(path, ReadFileOptions::default(), sandbox)
+        .await
+        .map_err(|error| {
+            FunctionCallError::RespondToModel(format!(
+                "fuzz_view_edit failed to read `{}`: {error}",
+                path_display(path)
+            ))
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_HASHLINE_FILE_SIZE {
+        return Err(FunctionCallError::RespondToModel(format!(
+            "fuzz_view_edit file `{}` is too large ({} bytes); maximum supported size is {MAX_HASHLINE_FILE_SIZE} bytes",
+            path_display(path),
+            bytes.len()
+        )));
+    }
     let text = String::from_utf8(bytes).map_err(|error| {
         FunctionCallError::RespondToModel(format!(
             "fuzz_view_edit only supports UTF-8 text files; `{}` is not valid UTF-8: {error}",
             path_display(path)
         ))
     })?;
-    Ok(Document::parse(&text))
-}
-
-fn resolve_hashline_path(cwd: &PathUri, path: &str) -> Result<PathUri, FunctionCallError> {
-    if path.trim().is_empty() {
-        return Err(FunctionCallError::RespondToModel(
-            "fuzz_view_edit requires a non-empty `path`".to_string(),
-        ));
-    }
-    if let Ok(uri) = PathUri::parse(path) {
-        return Ok(uri);
-    }
-
-    let legacy_path: LegacyAppPathString =
-        serde_json::from_value(serde_json::Value::String(path.to_string())).map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "fuzz_view_edit path `{path}` is not valid UTF-8 path text: {error}"
-            ))
-        })?;
-    if let Some(convention) = legacy_path.infer_absolute_path_convention() {
-        return legacy_path.to_path_uri(convention).map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "fuzz_view_edit path `{path}` is not a valid absolute {convention} path: {error}"
-            ))
-        });
-    }
-
-    cwd.join(&path.replace('\\', "/")).map_err(|error| {
-        FunctionCallError::RespondToModel(format!(
-            "fuzz_view_edit failed to resolve `{path}` against `{cwd}`: {error}"
-        ))
+    let document = Document::parse(&text);
+    Ok(LoadedDocument {
+        document,
+        original: text,
     })
 }
 
 fn path_display(path: &PathUri) -> String {
     path.inferred_native_path_string()
-}
-
-fn path_event_key(path: &PathUri) -> PathBuf {
-    path.to_abs_path()
-        .map(AbsolutePathBuf::into_path_buf)
-        .unwrap_or_else(|_| PathBuf::from(path_display(path)))
 }
 
 fn require_anchor(args: &HashlineArgs) -> Result<&str, FunctionCallError> {
@@ -657,13 +816,6 @@ fn apply_mutation(
             "internal fuzz_view_edit mutation dispatch error".to_string(),
         )),
     }
-}
-
-fn hashline_unified_diff(before: &str, after: &str) -> String {
-    TextDiff::from_lines(before, after)
-        .unified_diff()
-        .context_radius(1)
-        .to_string()
 }
 
 fn mutation_output(

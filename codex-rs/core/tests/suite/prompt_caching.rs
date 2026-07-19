@@ -273,7 +273,6 @@ async fn prompt_tools_are_consistent_across_requests(
     }
     expected_tools_names.extend([
         "apply_patch",
-        "fuzz_view_edit",
         "view_image",
         "list_agent_models",
         "tool_search",

@@ -32,6 +32,7 @@ use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::RegisteredPath;
 use codex_utils_string::truncate_middle_with_token_budget;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -196,7 +197,14 @@ async fn emit_exec_command_begin(ctx: ToolEventCtx<'_>, exec_input: &ExecCommand
 }
 // Concrete, allocation-free emitter: avoid trait objects and boxed futures.
 pub(crate) enum ToolEmitter {
-    ApplyPatch {
+    Shell {
+        command: Vec<String>,
+        cwd: PathUri,
+        source: ExecCommandSource,
+        parsed_cmd: Vec<ParsedCommand>,
+        plugin_attribution: Option<PluginCommandAttribution>,
+    },
+    FileChange {
         changes: Arc<HashMap<String, FileChange>>,
         auto_approved: bool,
         // The tracker needs the owner even when the directory cannot be saved.
@@ -213,6 +221,23 @@ pub(crate) enum ToolEmitter {
 }
 
 impl ToolEmitter {
+    pub fn file_change_for_environment(
+        changes: HashMap<PathBuf, FileChange>,
+        auto_approved: bool,
+        environment_id: String,
+        cwd: PathUri,
+    ) -> Self {
+        let changes = changes
+            .into_iter()
+            .map(|(path, change)| (path.to_string_lossy().into_owned(), change))
+            .collect();
+        Self::FileChange {
+            changes: Arc::new(changes),
+            auto_approved,
+            cwd: RegisteredPath::new(environment_id, cwd),
+        }
+    }
+
     pub fn read(
         command: Vec<String>,
         cwd: PathUri,
@@ -226,6 +251,7 @@ impl ToolEmitter {
             cwd,
             source,
             parsed_cmd: vec![ParsedCommand::Read { cmd, name, path }],
+            plugin_attribution: None,
         }
     }
 
@@ -250,7 +276,34 @@ impl ToolEmitter {
     pub async fn emit(&self, ctx: ToolEventCtx<'_>, stage: ToolEventStage<'_>) {
         match (self, stage) {
             (
-                Self::ApplyPatch {
+                Self::Shell {
+                    command,
+                    cwd,
+                    source,
+                    parsed_cmd,
+                    plugin_attribution,
+                    ..
+                },
+                stage,
+            ) => {
+                emit_exec_stage(
+                    ctx,
+                    ExecCommandInput::new(
+                        command,
+                        cwd,
+                        parsed_cmd,
+                        *source,
+                        /*interaction_input*/ None,
+                        /*process_id*/ None,
+                        plugin_attribution.as_ref(),
+                    ),
+                    stage,
+                )
+                .await;
+            }
+
+            (
+                Self::FileChange {
                     changes,
                     auto_approved,
                     cwd,
@@ -273,7 +326,7 @@ impl ToolEmitter {
                     .await;
             }
             (
-                Self::ApplyPatch { changes, cwd, .. },
+                Self::FileChange { changes, cwd, .. },
                 ToolEventStage::Success {
                     output,
                     applied_patch_delta,
@@ -299,7 +352,7 @@ impl ToolEmitter {
                 .await;
             }
             (
-                Self::ApplyPatch { changes, cwd, .. },
+                Self::FileChange { changes, cwd, .. },
                 ToolEventStage::Failure(ToolEventFailure::Output(output)),
             ) => {
                 emit_patch_end(
@@ -318,7 +371,7 @@ impl ToolEmitter {
                 .await;
             }
             (
-                Self::ApplyPatch { changes, cwd, .. },
+                Self::FileChange { changes, cwd, .. },
                 ToolEventStage::Failure(ToolEventFailure::Message(message)),
             ) => {
                 emit_patch_end(
@@ -333,7 +386,7 @@ impl ToolEmitter {
                 .await;
             }
             (
-                Self::ApplyPatch { changes, cwd, .. },
+                Self::FileChange { changes, cwd, .. },
                 ToolEventStage::Failure(ToolEventFailure::Rejected {
                     message,
                     applied_patch_delta,
@@ -429,7 +482,7 @@ impl ToolEmitter {
                     // known prefix. Reuse the output-bearing path so the visible
                     // item still fails while the turn diff consumes that prefix.
                     let event = match (self, applied_patch_delta) {
-                        (Self::ApplyPatch { .. }, Some(delta)) => ToolEventStage::Success {
+                        (Self::FileChange { .. }, Some(delta)) => ToolEventStage::Success {
                             output,
                             applied_patch_delta: Some(delta),
                         },
@@ -457,8 +510,10 @@ impl ToolEmitter {
                 // TODO: We should add a new ToolError variant for user-declined approvals.
                 let normalized = if msg == "rejected by user" {
                     match self {
-                        Self::UnifiedExec { .. } => "exec command rejected by user".to_string(),
-                        Self::ApplyPatch { .. } => "patch rejected by user".to_string(),
+                        Self::Shell { .. } | Self::UnifiedExec { .. } => {
+                            "exec command rejected by user".to_string()
+                        }
+                        Self::FileChange { .. } => "patch rejected by user".to_string(),
                     }
                 } else {
                     msg
@@ -692,7 +747,7 @@ mod tests {
         .await
         .expect("apply patch");
 
-        ToolEmitter::ApplyPatch {
+        ToolEmitter::FileChange {
             changes: Arc::default(),
             auto_approved: false,
             cwd: RegisteredPath::new("local".into(), cwd),
@@ -751,6 +806,70 @@ mod tests {
             PatchApplyStatus::Failed,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn failed_exit_code_tracks_committed_delta() {
+        let output = ExecToolCallOutput {
+            exit_code: 1,
+            ..Default::default()
+        };
+        assert_failed_apply_patch_tracks_committed_delta(Ok(output), PatchApplyStatus::Failed)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn known_uncommitted_failure_preserves_existing_turn_diff() {
+        let (session, turn, rx_event) =
+            make_session_and_context_with_dynamic_tools_and_rx(Vec::new()).await;
+        let tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
+        let dir = tempdir().expect("tempdir");
+        let cwd = PathUri::from_host_native_path(dir.path()).expect("absolute cwd");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let existing_delta = codex_apply_patch::apply_patch(
+            "*** Begin Patch\n*** Add File: existing.txt\n+before\n*** End Patch",
+            &cwd,
+            &mut stdout,
+            &mut stderr,
+            LOCAL_FS.as_ref(),
+            /*sandbox*/ None,
+        )
+        .await
+        .expect("apply patch");
+        tracker.lock().await.track_delta("", &existing_delta);
+        let before = tracker.lock().await.get_unified_diff();
+
+        let output = ExecToolCallOutput {
+            exit_code: 1,
+            ..Default::default()
+        };
+        let no_change = AppliedPatchDelta::default();
+        ToolEmitter::FileChange {
+            changes: Arc::default(),
+            auto_approved: true,
+            cwd: RegisteredPath::new("local".into(), cwd),
+        }
+        .finish(
+            ToolEventCtx::new(
+                session.as_ref(),
+                turn.as_ref(),
+                turn.model_info(),
+                "call-id",
+                Some(&tracker),
+            ),
+            Ok(output),
+            Some(&no_change),
+        )
+        .await
+        .expect_err("failed edit");
+
+        let completed = rx_event.recv().await.expect("item completed event");
+        assert!(matches!(completed.msg, EventMsg::ItemCompleted(_)));
+        assert_eq!(tracker.lock().await.get_unified_diff(), before);
+        while let Ok(event) = rx_event.try_recv() {
+            assert!(!matches!(event.msg, EventMsg::TurnDiff(_)));
+        }
     }
 
     #[tokio::test]
