@@ -246,7 +246,7 @@ fn file_paths_for_action(action: &ApplyPatchAction) -> Vec<PathUri> {
     keys
 }
 
-fn write_permissions_for_paths(
+pub(super) fn write_permissions_for_paths(
     file_paths: &[PathUri],
     matching: &PatchPolicyMatcher<'_>,
 ) -> io::Result<Option<AdditionalPermissionProfile>> {
@@ -757,7 +757,7 @@ async fn execute_prepared_patch(
         }
     }
 
-    let emitter = ToolEmitter::ApplyPatch {
+    let emitter = ToolEmitter::FileChange {
         changes: Arc::clone(&request.changes),
         auto_approved: matches!(
             request.exec_approval_requirement,
