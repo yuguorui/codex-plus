@@ -69,6 +69,7 @@ const LEGACY_PID_FILE_NAME: &str = "app-server.pid";
 const LEGACY_UPDATE_PID_FILE_NAME: &str = "app-server-updater.pid";
 const DAEMON_PID_FILE_NAME: &str = "daemon.pid";
 const DAEMON_UPDATE_PID_FILE_NAME: &str = "daemon-updater.pid";
+pub(crate) const CLI_DISPLAY_VERSION: &str = env!("CODEX_CLI_DISPLAY_VERSION");
 const OPERATION_LOCK_FILE_NAME: &str = "daemon.lock";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const STATE_DIR_NAME: &str = "app-server-daemon";
@@ -1001,7 +1002,7 @@ impl Daemon {
             managed_codex_path: managed.managed_codex_bin,
             managed_codex_version,
             socket_path: self.socket_path.clone(),
-            cli_version: env!("CARGO_PKG_VERSION").to_string(),
+            cli_version: CLI_DISPLAY_VERSION.to_string(),
             app_server_version: info.app_server_version,
         })
     }
@@ -1241,7 +1242,7 @@ impl Daemon {
             managed_codex_path: self.managed_codex_bin.clone(),
             managed_codex_version,
             socket_path: self.socket_path.clone(),
-            cli_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            cli_version: Some(CLI_DISPLAY_VERSION.to_string()),
             app_server_version,
         }
     }
@@ -1258,7 +1259,7 @@ impl Daemon {
             backend,
             remote_control_enabled,
             socket_path: self.socket_path.clone(),
-            cli_version: env!("CARGO_PKG_VERSION").to_string(),
+            cli_version: CLI_DISPLAY_VERSION.to_string(),
             app_server_version,
         }
     }
