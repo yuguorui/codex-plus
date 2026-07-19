@@ -267,7 +267,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
         session_configured_event: &SessionConfiguredEvent,
         workspace_roots: &[PathUri],
     ) {
-        const VERSION: &str = env!("CARGO_PKG_VERSION");
+        const VERSION: &str = env!("CODEX_CLI_DISPLAY_VERSION");
         self.output
             .stderr(format_args!("OpenAI Codex v{VERSION}\n--------"));
         for (key, value) in
