@@ -1962,6 +1962,32 @@ impl Config {
             && reviewer_provider_id == OPENAI_PROVIDER_ID
     }
 
+    fn is_multi_agent_v2_explicitly_disabled(&self) -> bool {
+        let disabled_by_requirements = self
+            .config_layer_stack
+            .requirements()
+            .feature_requirements
+            .as_ref()
+            .and_then(|requirements| requirements.value.entries.get(Feature::MultiAgentV2.key()))
+            == Some(&false);
+        if disabled_by_requirements {
+            return true;
+        }
+        self.config_layer_stack
+            .layers_high_to_low()
+            .filter_map(|layer| {
+                let feature = layer
+                    .config
+                    .get("features")?
+                    .get(Feature::MultiAgentV2.key())?;
+                feature
+                    .as_bool()
+                    .or_else(|| feature.get("enabled").and_then(toml::Value::as_bool))
+            })
+            .next()
+            == Some(false)
+    }
+
     pub(crate) fn multi_agent_version_override(
         &self,
         selected: Option<MultiAgentVersion>,
@@ -1975,6 +2001,14 @@ impl Config {
             )
         } else if !self.agents_enabled {
             Some(MultiAgentVersion::Disabled)
+        } else if selected.is_some_and(MultiAgentVersion::uses_v2_runtime)
+            && self.is_multi_agent_v2_explicitly_disabled()
+        {
+            Some(if self.features.enabled(Feature::Collab) {
+                MultiAgentVersion::V1
+            } else {
+                MultiAgentVersion::Disabled
+            })
         } else {
             None
         }
@@ -5856,3 +5890,55 @@ mod provider_and_auth_tests;
 #[cfg(test)]
 #[path = "runtime_settings_tests.rs"]
 mod runtime_settings_tests;
+
+#[cfg(test)]
+mod multi_agent_v2_override_tests {
+    use super::*;
+    use crate::config::config_fixture::ConfigFixture;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn explicit_multi_agent_v2_disable_downgrades_v2_but_preserves_disabled_and_none()
+    -> std::io::Result<()> {
+        let fixture = ConfigFixture::new()?;
+        fixture.write_user_config("[features]\nmulti_agent_v2 = false\n")?;
+        let config = fixture.load().await?;
+
+        assert_eq!(
+            config.multi_agent_version_override(Some(MultiAgentVersion::V2)),
+            Some(MultiAgentVersion::V1)
+        );
+        assert_eq!(
+            config.multi_agent_version_override(Some(MultiAgentVersion::V3)),
+            Some(MultiAgentVersion::V1)
+        );
+        assert_eq!(
+            config.multi_agent_version_override(Some(MultiAgentVersion::Disabled)),
+            None
+        );
+        assert_eq!(
+            config.multi_agent_version_for_model(Some(MultiAgentVersion::Disabled)),
+            MultiAgentVersion::Disabled
+        );
+        assert_eq!(config.multi_agent_version_override(/*selected*/ None), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requirements_multi_agent_v2_false_downgrades_v2_and_preserves_disabled()
+    -> std::io::Result<()> {
+        let fixture = ConfigFixture::new()?;
+        fixture.write_requirements("[feature_requirements]\nmulti_agent_v2 = false\n")?;
+        let config = fixture.load().await?;
+
+        assert_eq!(
+            config.multi_agent_version_for_model(Some(MultiAgentVersion::V2)),
+            MultiAgentVersion::V1
+        );
+        assert_eq!(
+            config.multi_agent_version_for_model(Some(MultiAgentVersion::Disabled)),
+            MultiAgentVersion::Disabled
+        );
+        Ok(())
+    }
+}

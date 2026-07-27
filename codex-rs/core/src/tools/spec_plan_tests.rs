@@ -3519,8 +3519,9 @@ async fn v1_multi_agent_tools_defer_when_tool_search_available() {
     })
     .await;
 
-    plan.assert_visible_contains(&["tool_search", "list_agent_models"]);
+    plan.assert_visible_contains(&["tool_search"]);
     plan.assert_visible_lacks(&[
+        "list_agent_models",
         "spawn_agent",
         "send_input",
         "resume_agent",
@@ -3528,6 +3529,7 @@ async fn v1_multi_agent_tools_defer_when_tool_search_available() {
         "close_agent",
         "interrupt_agent",
     ]);
+    assert_eq!(plan.exposure("list_agent_models"), ToolExposure::Deferred);
     for tool_name in [
         "spawn_agent",
         "send_input",
