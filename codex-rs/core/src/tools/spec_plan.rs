@@ -2088,7 +2088,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                     "spawn_agent",
                 ))
             {
-                registry.add(ListAgentModelsHandler);
+                registry.add_with_exposure(ListAgentModelsHandler, exposure);
             }
             registry.add_with_exposure(
                 SpawnAgentHandler::new(SpawnAgentToolOptions {
