@@ -10,6 +10,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -66,21 +67,50 @@ impl Handler {
             .services
             .local_agent_runtime
             .control(session.session_id());
-        let mut threads = Vec::with_capacity(receiver_thread_ids.len());
+        enum WaitTarget {
+            Live(Arc<crate::CodexThread>),
+            Closed(AgentStatus),
+            Error(CodexErr),
+        }
+
+        let mut targets = Vec::with_capacity(receiver_thread_ids.len());
         let mut receiver_agents = Vec::with_capacity(receiver_thread_ids.len());
         let mut target_by_thread_id = HashMap::with_capacity(receiver_thread_ids.len());
         for receiver_thread_id in &receiver_thread_ids {
-            let thread = local_agent_control
+            let authorized =
+                local_agent_control.authorize_agent_access(session.thread_id, *receiver_thread_id);
+            let live = local_agent_control
                 .owned_live_thread(*receiver_thread_id)
                 .await;
-            let authorized = thread.is_ok();
-            threads.push(thread);
-            if !authorized {
-                continue;
-            }
-            let agent_metadata = local_agent_control
-                .get_agent_metadata(*receiver_thread_id)
-                .unwrap_or_default();
+            let (target, agent_metadata) = match (authorized, live) {
+                (Ok(agent_metadata), Ok(thread)) => (WaitTarget::Live(thread), agent_metadata),
+                (Ok(agent_metadata), Err(err)) => {
+                    let target = if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_))
+                        && let Some(status) =
+                            local_agent_control.closed_agent_status(*receiver_thread_id)
+                    {
+                        WaitTarget::Closed(status)
+                    } else {
+                        WaitTarget::Error(err)
+                    };
+                    (target, agent_metadata)
+                }
+                (Err(_), Ok(thread)) => {
+                    if local_agent_control
+                        .get_agent_metadata(*receiver_thread_id)
+                        .is_some()
+                    {
+                        targets.push(WaitTarget::Closed(AgentStatus::NotFound));
+                        continue;
+                    }
+                    (WaitTarget::Live(thread), Default::default())
+                }
+                (Err(_), Err(err)) => {
+                    targets.push(WaitTarget::Error(err));
+                    continue;
+                }
+            };
+            targets.push(target);
             target_by_thread_id.insert(
                 *receiver_thread_id,
                 agent_metadata
@@ -129,7 +159,15 @@ impl Handler {
 
         let mut status_rxs = Vec::with_capacity(receiver_thread_ids.len());
         let mut initial_final_statuses = Vec::new();
-        for (id, thread) in receiver_thread_ids.iter().zip(threads) {
+        for (id, target) in receiver_thread_ids.iter().zip(targets) {
+            let thread = match target {
+                WaitTarget::Live(thread) => Ok(thread),
+                WaitTarget::Closed(status) => {
+                    initial_final_statuses.push((*id, status));
+                    continue;
+                }
+                WaitTarget::Error(err) => Err(err),
+            };
             let subscription = async {
                 let mut updates = local_agent_control.subscribe_thread_status(thread?).await;
                 let initial = updates
