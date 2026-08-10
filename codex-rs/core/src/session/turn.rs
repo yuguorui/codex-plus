@@ -2502,7 +2502,7 @@ async fn run_sampling_request(
                             last_agent_message: AssistantMessages::default(),
                         },
                         notify_messages,
-                    ));
+                    )));
                 }
                 CodexErrorDetails::ContextWindowExceeded => {
                     sess.set_total_tokens_full(&turn_context).await;
@@ -3013,6 +3013,9 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
         | EventMsg::EnvironmentDisconnected(_)
         | EventMsg::ThreadGoalUpdated(_)
         | EventMsg::ThreadQueueChanged(_)
+        | EventMsg::WorkflowStarted(_)
+        | EventMsg::WorkflowProgress(_)
+        | EventMsg::WorkflowCompleted(_)
         | EventMsg::McpStartupUpdate(_)
         | EventMsg::McpStartupComplete(_)
         | EventMsg::McpToolCallBegin(_)
