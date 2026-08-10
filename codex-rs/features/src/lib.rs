@@ -131,6 +131,8 @@ pub enum Feature {
     SecretAuthStorage,
     /// Allow managing multiple saved ChatGPT logins.
     ChatgptAccountSwitching,
+    /// Enable deterministic JavaScript workflows that orchestrate subagents.
+    Workflows,
 
     /// Automatically start the shared local daemon for eligible interactive launches.
     DaemonAutoStart,
@@ -1491,6 +1493,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "code_mode_mcp_result_dedup",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::Workflows,
+        key: "workflows",
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::CodeModeBufferedExec,
