@@ -28,6 +28,7 @@ use codex_protocol::turn_input::InjectedResponseItem;
 use codex_protocol::turn_input::ItemRetention;
 use codex_protocol::turn_input::ResponseItemAnnotations;
 use codex_utils_path_uri::PathUri;
+use codex_workflow_extension::WorkflowService;
 use tokio::sync::Semaphore;
 
 use crate::image_url::REMOTE_IMAGE_URL_ERROR;
@@ -105,6 +106,7 @@ pub(crate) struct TurnRequestProcessor {
     steer_recency_writer: Arc<Semaphore>,
     skills_watcher: Arc<SkillsWatcher>,
     turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
+    workflow_service: WorkflowService,
 }
 
 fn map_additional_context(
@@ -163,6 +165,7 @@ impl TurnRequestProcessor {
         thread_watch_manager: ThreadWatchManager,
         skills_watcher: Arc<SkillsWatcher>,
         turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
+        workflow_service: WorkflowService,
     ) -> Self {
         Self {
             thread_manager,
@@ -177,6 +180,7 @@ impl TurnRequestProcessor {
             steer_recency_writer: Arc::new(Semaphore::new(/*permits*/ 1)),
             skills_watcher,
             turn_cost_worker,
+            workflow_service,
         }
     }
 
@@ -1840,6 +1844,7 @@ impl TurnRequestProcessor {
             codex_home: self.config.codex_home.to_path_buf(),
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
+            workflow_service: self.workflow_service.clone(),
         }
     }
 

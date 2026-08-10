@@ -14,6 +14,8 @@ use crate::protocol::v2::WebSearchAction;
 use codex_extension_items::ExtensionItem as CoreExtensionItem;
 use codex_extension_items::image_generation::ImageGenerationInputImage;
 use codex_extension_items::sleep::SleepItem as CoreSleepItem;
+use codex_extension_items::workflow::WorkflowResultReadItem as CoreWorkflowResultReadItem;
+use codex_extension_items::workflow::WorkflowResultReadStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
 use codex_protocol::items::CommandExecutionItem as CoreCommandExecutionItem;
@@ -662,6 +664,81 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
             image_metadata: Default::default(),
         })]
     );
+}
+
+#[test]
+fn workflow_result_read_lifecycle_updates_one_history_item() {
+    for terminal_status in [
+        WorkflowResultReadStatus::Completed,
+        WorkflowResultReadStatus::Failed,
+    ] {
+        let turn_id = "turn-workflow-read";
+        let thread_id = ThreadId::new();
+        let mut builder = ThreadHistoryBuilder::new();
+        builder.handle_event(&EventMsg::TurnStarted(TurnStartedEvent {
+            turn_attribution: None,
+            turn_id: turn_id.to_string(),
+            client_turn_id: None,
+            root_turn_id: None,
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        }));
+        builder.handle_event(&EventMsg::ItemStarted(ItemStartedEvent {
+            thread_id,
+            turn_id: turn_id.to_string(),
+            item: CoreTurnItem::Extension(CoreExtensionItem::WorkflowResultRead(
+                CoreWorkflowResultReadItem {
+                    id: "read-workflow-result".to_string(),
+                    run_id: Some("wf_history".to_string()),
+                    status: WorkflowResultReadStatus::InProgress,
+                },
+            )),
+            started_at_ms: 1,
+        }));
+
+        assert_eq!(
+            builder.turn_snapshot(turn_id).expect("active turn").items,
+            vec![ThreadItem {
+                payload: ThreadItemPayload::WorkflowResultRead(CoreWorkflowResultReadItem {
+                    id: "read-workflow-result".to_string(),
+                    run_id: Some("wf_history".to_string()),
+                    status: WorkflowResultReadStatus::InProgress,
+                }),
+                started_at_ms: Some(1),
+                completed_at_ms: None,
+            }]
+        );
+
+        builder.handle_event(&EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id,
+            turn_id: turn_id.to_string(),
+            item: CoreTurnItem::Extension(CoreExtensionItem::WorkflowResultRead(
+                CoreWorkflowResultReadItem {
+                    id: "read-workflow-result".to_string(),
+                    run_id: Some("wf_history".to_string()),
+                    status: terminal_status,
+                },
+            )),
+            content_token_count: None,
+            started_at_ms: Some(1),
+            completed_at_ms: 2,
+        }));
+
+        assert_eq!(
+            builder.turn_snapshot(turn_id).expect("active turn").items,
+            vec![ThreadItem {
+                payload: ThreadItemPayload::WorkflowResultRead(CoreWorkflowResultReadItem {
+                    id: "read-workflow-result".to_string(),
+                    run_id: Some("wf_history".to_string()),
+                    status: terminal_status,
+                }),
+                started_at_ms: Some(1),
+                completed_at_ms: Some(2),
+            }]
+        );
+    }
 }
 
 #[test]

@@ -59,6 +59,7 @@ pub fn reviewer_tool_policy() -> ToolPolicy {
         dynamic_tools_only: false,
         require_unified_exec: true,
         expose_additional_permissions: false,
+        ..ToolPolicy::default()
     }
 }
 
