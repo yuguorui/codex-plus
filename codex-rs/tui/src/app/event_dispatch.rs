@@ -990,6 +990,16 @@ impl App {
             AppEvent::FetchHooksList { target } => {
                 self.fetch_hooks_list(app_server, target);
             }
+            AppEvent::OpenWorkflowDetail { run_id } => {
+                self.chat_widget.open_workflow_detail(&run_id);
+            }
+            AppEvent::OpenWorkflowAgentDetail {
+                run_id,
+                agent_index,
+            } => {
+                self.chat_widget
+                    .open_workflow_agent_detail(run_id, agent_index);
+            }
             AppEvent::OpenMarketplaceAddPrompt => {
                 self.chat_widget.open_marketplace_add_prompt();
             }
@@ -2524,6 +2534,10 @@ impl App {
             | AppEvent::SyntaxThemeSelected { .. }
             | AppEvent::KeymapCaptured { .. }
             | AppEvent::KeymapCleared { .. }
+            | AppEvent::OpenWorkflows
+            | AppEvent::StopWorkflow { .. }
+            | AppEvent::SkipWorkflowAgent { .. }
+            | AppEvent::RetryWorkflowAgent { .. }
             | AppEvent::YearRecap(..) => {
                 return Ok(Dispatch::Legacy(Box::new(LegacyEvent {
                     event,

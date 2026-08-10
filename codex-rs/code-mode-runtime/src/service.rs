@@ -56,6 +56,15 @@ pub struct InProcessCodeModeSession {
     catalog: Mutex<(u64, runtime::ToolCatalog)>,
     options: CodeModeSessionOptions,
     tool_preloads: &'static [ToolPreload],
+    string_code_generation: StringCodeGeneration,
+}
+
+/// Controls whether a code-mode session may compile JavaScript supplied as a string.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StringCodeGeneration {
+    #[default]
+    Allow,
+    Deny,
 }
 
 impl InProcessCodeModeSession {
@@ -64,13 +73,28 @@ impl InProcessCodeModeSession {
     }
 
     pub fn with_limits(cell_execution_limits: CodeModeSessionCellExecutionLimits) -> Self {
-        Self::with_options(
-            CodeModeSessionOptions {
+        Self::with_limits_and_string_code_generation(
+            cell_execution_limits,
+            StringCodeGeneration::Allow,
+        )
+    }
+
+    pub fn with_limits_and_string_code_generation(
+        cell_execution_limits: CodeModeSessionCellExecutionLimits,
+        string_code_generation: StringCodeGeneration,
+    ) -> Self {
+        Self {
+            runtime: SessionRuntime::new_with_task_failure_handler(
+                /*task_failure_handler*/ None,
+            ),
+            catalog: Default::default(),
+            options: CodeModeSessionOptions {
                 cell_execution_limits,
                 ..CodeModeSessionOptions::default()
             },
-            /*task_failure_handler*/ None,
-        )
+            tool_preloads: &[],
+            string_code_generation,
+        }
     }
 
     /// Select output handling at creation. A session's mode must remain fixed
@@ -92,13 +116,8 @@ impl InProcessCodeModeSession {
             runtime: SessionRuntime::new_with_task_failure_handler(task_failure_handler),
             catalog: Default::default(),
             tool_preloads,
-            options: CodeModeSessionOptions {
-                cell_execution_limits: CodeModeSessionCellExecutionLimits {
-                    max_heap_size_bytes: None,
-                    ..options.cell_execution_limits
-                },
-                ..options
-            },
+            options,
+            string_code_generation: StringCodeGeneration::Allow,
         }
     }
 
@@ -146,6 +165,8 @@ impl InProcessCodeModeSession {
             enabled_tools: tools,
             tool_preloads: self.tool_preloads,
             source: request.source,
+            string_code_generation: self.string_code_generation,
+            max_heap_size_bytes: self.options.cell_execution_limits.max_heap_size_bytes,
         })
     }
 
