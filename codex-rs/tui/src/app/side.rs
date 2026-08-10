@@ -61,6 +61,7 @@ impl SideParentStatus {
             ServerRequest::ToolRequestUserInput { .. } => Some(SideParentStatus::NeedsInput),
             ServerRequest::CommandExecutionRequestApproval { .. }
             | ServerRequest::FileChangeRequestApproval { .. }
+            | ServerRequest::ExtensionToolRequestApproval { .. }
             | ServerRequest::McpServerElicitationRequest { .. }
             | ServerRequest::PermissionsRequestApproval { .. }
             | ServerRequest::ApplyPatchApproval { .. }

@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -664,6 +665,11 @@ pub(crate) struct ConnectionCapabilities {
     pub(crate) request_attestation: bool,
 }
 
+pub(crate) struct SubscribedConnectionPage {
+    pub(crate) connection_ids: Vec<ConnectionId>,
+    pub(crate) next_after: Option<ConnectionId>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ThreadStateManager {
     state: Arc<Mutex<ThreadStateManagerInner>>,
@@ -671,6 +677,7 @@ pub(crate) struct ThreadStateManager {
     // enqueue work on the active per-thread listener.
     listener_commands:
         Arc<StdMutex<HashMap<ThreadId, mpsc::UnboundedSender<ThreadListenerCommand>>>>,
+    subscriber_attached: Arc<Notify>,
 }
 
 /// A listener's state, which may not have been published to the manager yet.
@@ -780,6 +787,66 @@ impl ThreadStateManager {
             .await;
     }
 
+    pub(crate) async fn wait_for_new_thread_subscriber(&self, thread_id: ThreadId) {
+        const TRANSIENT_SUBSCRIBER_RETRY_INTERVAL: std::time::Duration =
+            std::time::Duration::from_secs(1);
+
+        loop {
+            let notified = self.subscriber_attached.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let subscribers = {
+                let state = self.state.lock().await;
+                state
+                    .threads
+                    .get(&thread_id)
+                    .map(|entry| entry.subscribers.subscribe())
+            };
+            let Some(mut subscribers) = subscribers else {
+                // Thread is unloaded; wait for any subscriber attachment without
+                // inserting a phantom ThreadEntry into `state.threads`.
+                notified.await;
+                if self.has_subscribers(thread_id).await {
+                    return;
+                }
+                continue;
+            };
+            if subscribers.borrow_and_update().0 != SubscriptionState::Unsubscribed {
+                // The thread already has a subscriber (for example after transient outbound
+                // queue saturation). Wake promptly on a new subscriber attachment, a
+                // subscription transition, or a bounded interval so the delivery retry worker
+                // cannot block forever.
+                tokio::select! {
+                    () = notified => return,
+                    changed = subscribers.changed() => {
+                        if changed.is_err()
+                            || subscribers.borrow_and_update().0 != SubscriptionState::Unsubscribed
+                        {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(TRANSIENT_SUBSCRIBER_RETRY_INTERVAL) => return,
+                }
+            } else {
+                tokio::select! {
+                    () = notified => {
+                        if self.has_subscribers(thread_id).await {
+                            return;
+                        }
+                    }
+                    changed = subscribers.changed() => {
+                        if changed.is_err() {
+                            continue;
+                        }
+                        if subscribers.borrow_and_update().0 != SubscriptionState::Unsubscribed {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn subscribed_connection_ids(&self, thread_id: ThreadId) -> Vec<ConnectionId> {
         let state = self.state.lock().await;
         state
@@ -787,6 +854,54 @@ impl ThreadStateManager {
             .get(&thread_id)
             .map(|thread_entry| thread_entry.subscriptions.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) async fn subscribed_connection_page(
+        &self,
+        thread_id: ThreadId,
+        after: Option<ConnectionId>,
+        limit: usize,
+    ) -> SubscribedConnectionPage {
+        let state = self.state.lock().await;
+        let Some(thread_entry) = state.threads.get(&thread_id) else {
+            return SubscribedConnectionPage {
+                connection_ids: Vec::new(),
+                next_after: None,
+            };
+        };
+        let mut connection_ids = thread_entry
+            .subscriptions
+            .keys()
+            .copied()
+            .filter(|connection_id| after.map_or(true, |after| *connection_id > after))
+            .collect::<Vec<_>>();
+        connection_ids.sort_unstable();
+        connection_ids.truncate(limit.saturating_add(1));
+        let has_more = connection_ids.len() > limit;
+        if has_more {
+            connection_ids.pop();
+        }
+        let next_after = has_more.then(|| connection_ids.last().copied()).flatten();
+        SubscribedConnectionPage {
+            connection_ids,
+            next_after,
+        }
+    }
+
+    pub(crate) async fn retain_subscribed_connections(
+        &self,
+        thread_id: ThreadId,
+        connection_ids: &[ConnectionId],
+    ) -> Vec<ConnectionId> {
+        let state = self.state.lock().await;
+        let Some(thread_entry) = state.threads.get(&thread_id) else {
+            return Vec::new();
+        };
+        connection_ids
+            .iter()
+            .copied()
+            .filter(|connection_id| thread_entry.subscriptions.contains_key(connection_id))
+            .collect()
     }
 
     pub(crate) async fn thread_state(&self, thread_id: ThreadId) -> Arc<Mutex<ThreadState>> {
@@ -1046,7 +1161,12 @@ impl ThreadStateManager {
             }
         }
         entry.update_subscription_state();
-        Ok(Some((installed, entry.subscribers.subscribe(), attached)))
+        let rx = entry.subscribers.subscribe();
+        drop(state);
+        if attached {
+            self.subscriber_attached.notify_waiters();
+        }
+        Ok(Some((installed, rx, attached)))
     }
 
     pub(crate) async fn try_add_connection_to_thread(
@@ -1070,6 +1190,8 @@ impl ThreadStateManager {
             .or_default()
             .owners = vec![thread_id];
         thread_entry.update_subscription_state();
+        drop(state);
+        self.subscriber_attached.notify_waiters();
         true
     }
 

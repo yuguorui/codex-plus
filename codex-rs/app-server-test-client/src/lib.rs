@@ -34,6 +34,9 @@ use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol::CommandExecutionRequestApprovalResponse;
 use codex_app_server_protocol::CommandExecutionStatus;
 use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::ExtensionToolApprovalDecision;
+use codex_app_server_protocol::ExtensionToolRequestApprovalParams;
+use codex_app_server_protocol::ExtensionToolRequestApprovalResponse;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::FileChangeRequestApprovalResponse;
@@ -2015,6 +2018,9 @@ impl CodexClient {
             ServerRequest::FileChangeRequestApproval { request_id, params } => {
                 self.approve_file_change_request(request_id, params)?;
             }
+            ServerRequest::ExtensionToolRequestApproval { request_id, params } => {
+                self.approve_extension_tool_request(request_id, params)?;
+            }
             ServerRequest::ToolRequestUserInput { request_id, params } => {
                 let response = request_user_input::prompt_for_answers(&params)?;
                 self.send_server_request_response(request_id, &response)?;
@@ -2130,6 +2136,35 @@ impl CodexClient {
         };
         self.send_server_request_response(request_id, &response)?;
         println!("< approved fileChange request for item {item_id}");
+        Ok(())
+    }
+
+    fn approve_extension_tool_request(
+        &mut self,
+        request_id: RequestId,
+        params: ExtensionToolRequestApprovalParams,
+    ) -> Result<()> {
+        let ExtensionToolRequestApprovalParams {
+            thread_id,
+            turn_id,
+            item_id,
+            tool_name,
+            header,
+            question,
+            ..
+        } = params;
+
+        println!(
+            "\n< extensionTool approval requested for thread {thread_id}, turn {turn_id}, item {item_id}, tool {tool_name} ({header})"
+        );
+        println!("< question: {question}");
+
+        let response = ExtensionToolRequestApprovalResponse {
+            decision: ExtensionToolApprovalDecision::Accept,
+            reason: None,
+        };
+        self.send_server_request_response(request_id, &response)?;
+        println!("< approved extensionTool request for item {item_id}");
         Ok(())
     }
 

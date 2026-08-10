@@ -27,6 +27,7 @@ pub(crate) struct TurnState {
     pending_approvals: Arc<PendingApprovals>,
     pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
     pending_dynamic_tools: HashMap<String, oneshot::Sender<DynamicToolCallResult>>,
+    user_input_activity_observed: bool,
     pub(crate) tool_calls: u64,
     pub(crate) has_memory_citation: bool,
     pub(crate) token_usage_at_turn_start: TokenUsage,
@@ -125,6 +126,18 @@ impl TurnState {
             turn_id,
             approval_id,
         }
+    }
+
+    pub(crate) fn mark_user_input_activity_observed(&mut self) {
+        self.user_input_activity_observed = true;
+    }
+
+    pub(crate) fn user_input_activity_observed(&self) -> bool {
+        self.user_input_activity_observed
+    }
+
+    pub(crate) fn clear_user_input_activity_observed(&mut self) {
+        self.user_input_activity_observed = false;
     }
 
     pub(crate) fn insert_pending_approval(

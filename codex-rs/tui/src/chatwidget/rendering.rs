@@ -339,6 +339,7 @@ impl ChatWidget {
             return self.bottom_pane_renderable(options);
         }
 
+        let rendered_width = self.last_rendered_width.get().unwrap_or(u16::MAX);
         let active_cell_right_reserve = self.ambient_pet_wrap_reserved_cols();
         let mut flex = FlexRenderable::new();
         for cell in live_mcp_rows.chain(self.transcript.active_cell.as_deref()) {
@@ -366,6 +367,28 @@ impl ChatWidget {
             };
             flex.push(/*flex*/ 1, RenderableItem::Owned(Box::new(row)));
         }
+        let bottom_pane_renderable = self.bottom_pane_renderable(options).inset(Insets::tlbr(
+            /*top*/ 1, /*left*/ 0, /*bottom*/ 0, /*right*/ 0,
+        ));
+        let active_workflow_cell_renderable = if self.workflows.has_active_runs() {
+            let reserved_height = bottom_pane_renderable
+                .desired_height(rendered_width)
+                .saturating_add(/*workflow_separator*/ 1);
+            let max_height = self
+                .last_screen_height
+                .get()
+                .unwrap_or(u16::MAX)
+                .saturating_sub(reserved_height)
+                .max(/*workflow_rows*/ 1);
+            RenderableItem::Owned(Box::new(ConstrainedWorkflowRenderable {
+                workflow: &self.workflows,
+                top: 1,
+                right: active_cell_right_reserve,
+                max_height,
+            }))
+        } else {
+            RenderableItem::Owned(Box::new(()))
+        };
         for cell in self.live_auxiliary_cells() {
             flex.push(
                 /*flex*/ 1,
@@ -378,12 +401,8 @@ impl ChatWidget {
                 })),
             );
         }
-        flex.push(
-            /*flex*/ 0,
-            self.bottom_pane_renderable(options).inset(Insets::tlbr(
-                /*top*/ 1, /*left*/ 0, /*bottom*/ 0, /*right*/ 0,
-            )),
-        );
+        flex.push(/*flex*/ 0, active_workflow_cell_renderable);
+        flex.push(/*flex*/ 0, bottom_pane_renderable);
         RenderableItem::Owned(Box::new(flex))
     }
 
@@ -558,12 +577,19 @@ impl ChatWidget {
         width: u16,
         render_cell: impl Fn(&dyn HistoryCell, u16) -> Vec<HyperlinkLine>,
     ) -> Option<Vec<HyperlinkLine>> {
+        let workflow_cell = self.workflows.has_active_runs().then_some(&self.workflows);
         let cells = self
             .transcript
             .active_cell
             .as_deref()
             .into_iter()
-            .chain(self.live_auxiliary_cells());
+            .chain(self.live_auxiliary_cells())
+            .chain(workflow_cell.map(|cell| cell as &dyn HistoryCell))
+            .chain(
+                self.active_hook_cell
+                    .as_ref()
+                    .map(|cell| cell as &dyn HistoryCell),
+            );
         let mut lines = Vec::new();
         for cell in cells {
             let cell_lines = render_cell(cell, width);
@@ -591,6 +617,10 @@ impl ChatWidget {
 
     pub(crate) fn note_rendered_width(&self, width: u16) {
         self.last_rendered_width.set(Some(width));
+    }
+
+    pub(crate) fn note_screen_height(&self, height: u16) {
+        self.last_screen_height.set(Some(height));
     }
 }
 
@@ -691,6 +721,61 @@ impl TranscriptAreaRenderable<'_> {
             area.width.saturating_sub(self.right).max(1),
             height,
         )
+    }
+}
+
+/// Caps the live workflow tail so fixed-height details cannot push the composer
+/// out of the terminal viewport. When the full cell fits, it renders unchanged.
+struct ConstrainedWorkflowRenderable<'a> {
+    workflow: &'a WorkflowUiState,
+    top: u16,
+    right: u16,
+    max_height: u16,
+}
+
+impl Renderable for ConstrainedWorkflowRenderable<'_> {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let child_width = area.width.saturating_sub(self.right);
+        let child_height = area.height.saturating_sub(self.top);
+        if child_width == 0 || child_height == 0 {
+            return;
+        }
+        let child_area = Rect::new(
+            area.x,
+            area.y.saturating_add(self.top),
+            child_width,
+            child_height,
+        );
+        let lines = self
+            .workflow
+            .display_lines_for_height(child_area.width, child_area.height);
+        Clear.render(child_area, buf);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(child_area, buf);
+    }
+
+    fn desired_height(&self, width: u16) -> u16 {
+        let child_width = width.saturating_sub(self.right);
+        let child_height = self.max_height.saturating_sub(self.top);
+        if child_width == 0 || child_height == 0 {
+            return 0;
+        }
+        let lines = self
+            .workflow
+            .display_lines_for_height(child_width, child_height);
+        let content_height = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .line_count(child_width)
+            .min(usize::from(child_height)) as u16;
+        if content_height == 0 {
+            0
+        } else {
+            content_height.saturating_add(self.top).min(self.max_height)
+        }
     }
 }
 

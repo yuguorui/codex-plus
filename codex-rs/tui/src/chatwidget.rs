@@ -45,6 +45,7 @@ use crate::app_command::AppCommand;
 use crate::app_event::HistoryLookupResponse;
 use crate::approval_events::ApplyPatchApprovalRequestEvent;
 use crate::approval_events::ExecApprovalRequestEvent;
+use crate::approval_events::ExtensionToolApprovalRequestEvent;
 use crate::backend_id::BackendId;
 use crate::bottom_pane::StatusLineItem;
 use crate::bottom_pane::StatusLineSetupView;
@@ -88,6 +89,7 @@ use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_app_server_protocol::CreditsSnapshot;
 use codex_app_server_protocol::ErrorNotification;
+use codex_app_server_protocol::ExtensionToolRequestApprovalParams;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::FileUpdateChange;
 use codex_app_server_protocol::GuardianApprovalReviewAction;
@@ -205,6 +207,7 @@ use crate::bottom_pane::ColumnWidthMode;
 use crate::bottom_pane::DOUBLE_PRESS_QUIT_SHORTCUT_ENABLED;
 use crate::bottom_pane::ExecApprovalRequest;
 use crate::bottom_pane::ExperimentalFeaturesView;
+use crate::bottom_pane::ExtensionToolApprovalRequest;
 use crate::bottom_pane::GoalStatusIndicator;
 use crate::bottom_pane::HistoryEntry;
 use crate::bottom_pane::InputResult;
@@ -429,6 +432,7 @@ use self::turn_lifecycle::TurnLifecycleState;
 pub(crate) use turn_runtime::is_bio_policy_error;
 mod usage;
 mod user_messages;
+mod workflows;
 mod working_directory;
 pub(crate) use self::user_messages::MentionProjection;
 use self::user_messages::MessageDelivery;
@@ -459,6 +463,7 @@ use self::user_messages::remap_placeholders_for_message;
 use self::user_messages::user_message_display_for_history;
 use self::user_messages::user_message_for_restore;
 use self::user_messages::user_message_preview_text;
+use self::workflows::WorkflowUiState;
 pub(crate) use working_directory::background_terminal_message;
 mod warnings;
 #[path = "recap/mod.rs"]
@@ -734,6 +739,8 @@ pub(crate) struct ChatWidget {
     active_hook_cell: Option<HookCell>,
     // Reused for built-in pet CDN requests so redirects remain route-aware.
     pub(crate) pet_http_client: codex_http_client::RouteAwareClientPool,
+    // Dynamic workflows remain visible without replacing streamed answer/tool cells.
+    workflows: WorkflowUiState,
     // Ambient companion rendered over the transcript area, never inside the footer rows.
     ambient_pet: Option<crate::pets::AmbientPet>,
     configured_pet_load_generation: Option<ConfiguredPetLoadGeneration>,
@@ -816,6 +823,9 @@ pub(crate) struct ChatWidget {
     // Runtime metrics accumulated across delta snapshots for the active turn.
     turn_runtime_metrics: RuntimeMetricsSummary,
     last_rendered_width: std::cell::Cell<Option<u16>>,
+    // Current full-terminal height supplied by App before each frame; used to keep
+    // non-flex live workflow details from starving the composer.
+    last_screen_height: std::cell::Cell<Option<u16>>,
     // Feedback sink for /feedback
     feedback: codex_feedback::CodexFeedback,
     // Current session rollout path (if known)
@@ -1016,6 +1026,21 @@ fn patch_approval_request_from_params(
     }
 }
 
+fn extension_tool_approval_request_from_params(
+    params: ExtensionToolRequestApprovalParams,
+) -> ExtensionToolApprovalRequestEvent {
+    ExtensionToolApprovalRequestEvent {
+        call_id: params.item_id,
+        turn_id: params.turn_id,
+        tool_name: params.tool_name,
+        header: params.header,
+        question: params.question,
+        approve_label: params.approve_label,
+        deny_label: params.deny_label,
+        allow_for_session_label: params.allow_for_session_label,
+    }
+}
+
 fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsageInfo {
     TokenUsageInfo {
         total_token_usage: token_usage.total.into(),
@@ -1118,6 +1143,7 @@ impl ChatWidget {
         let request_thread_id = match request {
             ResolvedAppServerRequest::ExecApproval { thread_id, .. }
             | ResolvedAppServerRequest::FileChangeApproval { thread_id, .. }
+            | ResolvedAppServerRequest::ExtensionToolApproval { thread_id, .. }
             | ResolvedAppServerRequest::AppSignIn { thread_id, .. }
             | ResolvedAppServerRequest::PermissionsApproval { thread_id, .. } => {
                 Some(thread_id.as_str())
@@ -1309,6 +1335,7 @@ impl ChatWidget {
         self.update_due_hook_visibility();
         self.schedule_hook_timer_if_needed();
         self.tick_rate_limit_recovery_prompt(Instant::now());
+        self.schedule_workflow_frame_if_needed();
         self.bottom_pane.pre_draw_tick();
         // A settings save can close its picker between keypresses.
         if self.input_queue.wait_for_picker && !self.has_active_modal() {
@@ -2235,9 +2262,13 @@ impl ChatWidget {
     /// tick are unchanged. Stable sources still require a revision bump when their content changes.
     pub(crate) fn active_cell_transcript_key(&self) -> Option<ActiveCellTranscriptKey> {
         let cell = self.transcript.active_cell.as_deref();
+        let hook_cell = self.active_hook_cell.as_ref();
+        let workflow_cell = self.workflows.has_active_runs().then_some(&self.workflows);
         let mut sources = cell
             .into_iter()
             .chain(self.live_auxiliary_cells())
+            .chain(hook_cell.map(|cell| cell as &dyn HistoryCell))
+            .chain(workflow_cell.map(|cell| cell as &dyn HistoryCell))
             .peekable();
         sources.peek()?;
         let mut realtime_cells = self.realtime_conversation.live_transcript_cells();
@@ -2247,6 +2278,10 @@ impl ChatWidget {
             is_stream_continuation: cell.is_some_and(HistoryCell::is_stream_continuation),
             animation_tick: cell
                 .and_then(HistoryCell::transcript_animation_tick)
+                .or_else(|| {
+                    hook_cell.and_then(super::history_cell::HistoryCell::transcript_animation_tick)
+                })
+                .or_else(|| workflow_cell.and_then(HistoryCell::transcript_animation_tick))
                 .or_else(|| realtime_cells.find_map(|cell| cell.transcript_animation_tick())),
         })
     }

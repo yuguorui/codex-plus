@@ -18,6 +18,7 @@ pub(crate) use codex_app_server_transport::ConnectionId;
 pub(crate) use codex_app_server_transport::ConnectionOrigin;
 pub(crate) use codex_app_server_transport::DaemonShutdownAccess;
 pub(crate) use codex_app_server_transport::OutgoingMessage;
+pub(crate) use codex_app_server_transport::OutgoingWriteResult;
 pub(crate) use codex_app_server_transport::QueuedOutgoingMessage;
 pub(crate) use codex_app_server_transport::RemoteControlEnableError;
 pub(crate) use codex_app_server_transport::RemoteControlHandle;
@@ -167,7 +168,7 @@ async fn send_message_to_connection(
     connections: &mut HashMap<ConnectionId, OutboundConnectionState>,
     recipient: Recipient,
     mut message: OutgoingMessage,
-    write_complete_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    write_complete_tx: Option<tokio::sync::oneshot::Sender<OutgoingWriteResult>>,
 ) {
     let Recipient {
         connection_id,
@@ -239,6 +240,8 @@ pub(crate) async fn route_outgoing_envelope(
             {
                 send_message_to_connection(connections, recipient, message, write_complete_tx)
                     .await;
+            } else if let Some(write_complete_tx) = write_complete_tx {
+                let _ = write_complete_tx.send(OutgoingWriteResult::NotTarget);
             }
         }
         OutgoingEnvelope::Broadcast { message } => {

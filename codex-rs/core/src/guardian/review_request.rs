@@ -21,6 +21,29 @@ use tokio_util::sync::DropGuard;
 
 type RootHistory = (codex_protocol::ThreadId, Option<[u8; 16]>, u64);
 
+fn enforce_complete_extension_artifact(
+    prepared: &PreparedApproval,
+    outcome: &mut GuardianReviewOutcome,
+) {
+    if matches!(
+        outcome,
+        GuardianReviewOutcome::Completed(assessment)
+            if assessment.outcome == GuardianAssessmentOutcome::Allow
+    ) && matches!(
+        &prepared.request,
+        GuardianApprovalRequest::ExtensionTool { artifact, .. } if !artifact.is_complete()
+    ) {
+        // Extension actions are content-addressed; an automatic allow is only valid after
+        // the reviewer read the complete artifact.
+        if let GuardianReviewOutcome::Completed(assessment) = outcome {
+            assessment.outcome = GuardianAssessmentOutcome::Deny;
+            assessment.rationale =
+                "Automatic approval review did not read the complete bound approval artifact."
+                    .to_string();
+        }
+    }
+}
+
 fn root_history_key(root: &crate::GuardianRootSnapshot) -> RootHistory {
     (
         root.root_thread_id,
@@ -337,7 +360,7 @@ impl ReviewHost for ReviewRuntime {
         if let Some(attached) = &prepared.attached
             && (store.is_none() || extensions.get::<Arc<dyn AttachedReviewer>>().is_none())
         {
-            let (outcome, analytics) = attached
+            let (mut outcome, analytics) = attached
                 .attempt(
                     session,
                     prepared,
@@ -347,6 +370,7 @@ impl ReviewHost for ReviewRuntime {
                     cancellation,
                 )
                 .await;
+            enforce_complete_extension_artifact(prepared, &mut outcome);
             return (outcome, analytics, None);
         }
         // Attribute the verdict to the history versions at the start of this attempt.
@@ -382,7 +406,7 @@ impl ReviewHost for ReviewRuntime {
             root_versions,
         });
         drop(history);
-        let (outcome, analytics) = if let Some(attached) = &prepared.attached {
+        let (mut outcome, analytics) = if let Some(attached) = &prepared.attached {
             attached
                 .attempt(
                     session,
@@ -416,6 +440,7 @@ impl ReviewHost for ReviewRuntime {
             )
             .await
         };
+        enforce_complete_extension_artifact(prepared, &mut outcome);
 
         let review_evidence = match &outcome {
             GuardianReviewOutcome::Completed(_) => review_evidence,

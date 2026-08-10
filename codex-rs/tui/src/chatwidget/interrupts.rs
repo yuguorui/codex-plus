@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::approval_events::ApplyPatchApprovalRequestEvent;
 use crate::approval_events::ExecApprovalRequestEvent;
+use crate::approval_events::ExtensionToolApprovalRequestEvent;
 use crate::bottom_pane::PermissionsApprovalRequest;
 use crate::bottom_pane::UserInputRequest;
 use codex_app_server_protocol::McpServerElicitationRequestParams;
@@ -19,6 +20,7 @@ use super::ChatWidget;
 pub(crate) enum QueuedInterrupt {
     ExecApproval(ExecApprovalRequestEvent),
     ApplyPatchApproval(ApplyPatchApprovalRequestEvent),
+    ExtensionToolApproval(ExtensionToolApprovalRequestEvent),
     Elicitation {
         request_id: AppServerRequestId,
         params: McpServerElicitationRequestParams,
@@ -53,6 +55,7 @@ impl InterruptManager {
                 interrupt,
                 QueuedInterrupt::ExecApproval(_)
                     | QueuedInterrupt::ApplyPatchApproval(_)
+                    | QueuedInterrupt::ExtensionToolApproval(_)
                     | QueuedInterrupt::Elicitation { .. }
                     | QueuedInterrupt::RequestPermissions(_)
                     | QueuedInterrupt::RequestUserInput(_)
@@ -67,6 +70,11 @@ impl InterruptManager {
     pub(crate) fn push_apply_patch_approval(&mut self, ev: ApplyPatchApprovalRequestEvent) {
         self.queue
             .push_back(QueuedInterrupt::ApplyPatchApproval(ev));
+    }
+
+    pub(crate) fn push_extension_tool_approval(&mut self, ev: ExtensionToolApprovalRequestEvent) {
+        self.queue
+            .push_back(QueuedInterrupt::ExtensionToolApproval(ev));
     }
 
     pub(crate) fn push_elicitation(
@@ -131,6 +139,9 @@ impl InterruptManager {
             match q {
                 QueuedInterrupt::ExecApproval(ev) => chat.handle_exec_approval_now(ev),
                 QueuedInterrupt::ApplyPatchApproval(ev) => chat.handle_apply_patch_approval_now(ev),
+                QueuedInterrupt::ExtensionToolApproval(ev) => {
+                    chat.handle_extension_tool_approval_now(ev);
+                }
                 QueuedInterrupt::Elicitation { request_id, params } => {
                     chat.handle_elicitation_request_now(request_id, params);
                 }
@@ -154,6 +165,10 @@ impl QueuedInterrupt {
             }
             QueuedInterrupt::ApplyPatchApproval(ev) => {
                 matches!(request, ResolvedAppServerRequest::FileChangeApproval { id, .. }
+                    if ev.call_id == id.as_str())
+            }
+            QueuedInterrupt::ExtensionToolApproval(ev) => {
+                matches!(request, ResolvedAppServerRequest::ExtensionToolApproval { id, .. }
                     if ev.call_id == id.as_str())
             }
             QueuedInterrupt::Elicitation { request_id, params } => {

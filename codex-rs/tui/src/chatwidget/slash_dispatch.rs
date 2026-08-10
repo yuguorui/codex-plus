@@ -553,6 +553,12 @@ impl ChatWidget {
                     control: crate::app_event::VoiceControl::Toggle,
                 });
             }
+            SlashCommand::Workflows => {
+                if !self.config.features.enabled(Feature::Workflows) {
+                    return;
+                }
+                self.app_event_tx.send(AppEvent::OpenWorkflows);
+            }
             SlashCommand::Side | SlashCommand::Btw => {
                 self.request_empty_side_conversation(cmd);
             }
@@ -565,7 +571,7 @@ impl ChatWidget {
             SlashCommand::Agents => {
                 self.app_event_tx.send(AppEvent::OpenAgentsOverview);
             }
-            SlashCommand::MultiAgents => {
+            SlashCommand::Agent | SlashCommand::MultiAgents => {
                 self.app_event_tx.send(AppEvent::OpenAgentPicker);
             }
             SlashCommand::Permissions => {
@@ -1458,6 +1464,7 @@ impl ChatWidget {
             persistent_command_description: self.persistent_command_description(),
             pets_command_enabled: self.pets_enabled(),
             dots_enabled: self.config.features.enabled(Feature::TuiDots),
+            workflow_command_enabled: self.config.features.enabled(Feature::Workflows),
             service_tier_commands_enabled: !self.current_model_service_tier_commands().is_empty(),
             daybreak_command_description: self.daybreak_command_description(),
             voice_command_enabled: self.realtime_conversation_available_for_thread,
@@ -1512,6 +1519,7 @@ impl ChatWidget {
             | SlashCommand::Mcp
             | SlashCommand::Apps
             | SlashCommand::Plugins
+            | SlashCommand::Workflows
             | SlashCommand::Rollout
             | SlashCommand::Copy
             | SlashCommand::Raw
@@ -1559,6 +1567,7 @@ impl ChatWidget {
             | SlashCommand::Btw
             | SlashCommand::Keymap
             | SlashCommand::Dot
+            | SlashCommand::Agent
             | SlashCommand::Agents
             | SlashCommand::MultiAgents
             | SlashCommand::Permissions

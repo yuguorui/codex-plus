@@ -1,0 +1,54 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ExtensionToolApprovalDecision": {
+      "oneOf": [
+        {
+          "description": "Run the extension tool once.",
+          "enum": [
+            "accept"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Run the extension tool and remember approval for this scope in the current session.",
+          "enum": [
+            "acceptForSession"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Decline the extension tool call without aborting the turn.",
+          "enum": [
+            "decline"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Decline and interrupt the turn.",
+          "enum": [
+            "cancel"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "properties": {
+    "decision": {
+      "$ref": "#/definitions/ExtensionToolApprovalDecision"
+    },
+    "reason": {
+      "description": "Optional user-supplied rejection reason when declining.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "decision"
+  ],
+  "title": "ExtensionToolRequestApprovalResponse",
+  "type": "object"
+}

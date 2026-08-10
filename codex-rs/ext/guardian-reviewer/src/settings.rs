@@ -50,6 +50,7 @@ pub fn reviewer_tool_policy() -> ToolPolicy {
                 "view_image",
                 "exec",
                 "wait",
+                "read_guardian_approval_artifact",
             ]
             .into_iter()
             .map(ToolName::plain)
@@ -59,6 +60,7 @@ pub fn reviewer_tool_policy() -> ToolPolicy {
         dynamic_tools_only: false,
         require_unified_exec: true,
         expose_additional_permissions: false,
+        ..ToolPolicy::default()
     }
 }
 

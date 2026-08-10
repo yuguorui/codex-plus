@@ -2781,6 +2781,18 @@ async fn handle_server_request(
             )
             .await
         }
+        ServerRequest::ExtensionToolRequestApproval { request_id, params } => {
+            reject_server_request(
+                client,
+                request_id,
+                &method,
+                format!(
+                    "extension tool approval is not supported in exec mode for thread `{}`",
+                    params.thread_id
+                ),
+            )
+            .await
+        }
         ServerRequest::ToolRequestUserInput { request_id, params } => {
             reject_server_request(
                 client,

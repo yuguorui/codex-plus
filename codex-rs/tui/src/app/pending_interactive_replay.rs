@@ -21,6 +21,10 @@ enum PendingInteractiveRequest {
         turn_id: String,
         item_id: String,
     },
+    ExtensionToolApproval {
+        turn_id: String,
+        item_id: String,
+    },
     Elicitation {
         server_name: String,
         request_id: AppServerRequestId,
@@ -50,6 +54,12 @@ impl PendingInteractiveRequest {
                 turn_id: params.turn_id.clone(),
                 item_id: params.item_id.clone(),
             },
+            ServerRequest::ExtensionToolRequestApproval { params, .. } => {
+                Self::ExtensionToolApproval {
+                    turn_id: params.turn_id.clone(),
+                    item_id: params.item_id.clone(),
+                }
+            }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
                 Self::Elicitation {
                     server_name: params.server_name.clone(),
@@ -74,6 +84,7 @@ impl PendingInteractiveRequest {
         match self {
             Self::ExecApproval { turn_id, .. }
             | Self::PatchApproval { turn_id, .. }
+            | Self::ExtensionToolApproval { turn_id, .. }
             | Self::RequestPermissions { turn_id, .. }
             | Self::RequestUserInput { turn_id, .. } => Some(turn_id),
             Self::Elicitation { .. } => None,
@@ -90,6 +101,7 @@ impl PendingInteractiveReplayState {
             op.into(),
             AppCommand::ExecApproval { .. }
                 | AppCommand::PatchApproval { .. }
+                | AppCommand::ExtensionToolApproval { .. }
                 | AppCommand::ResolveElicitation { .. }
                 | AppCommand::ResolveAppSignIn { .. }
                 | AppCommand::ResolveUserVerification { .. }
@@ -112,6 +124,10 @@ impl PendingInteractiveReplayState {
             (AppCommand::PatchApproval { id, .. }, Request::PatchApproval { item_id, .. }) => {
                 id != item_id
             }
+            (
+                AppCommand::ExtensionToolApproval { id, .. },
+                Request::ExtensionToolApproval { item_id, .. },
+            ) => id != item_id,
             (
                 AppCommand::UserInputAnswer { id, .. },
                 Request::RequestUserInput { request_id, .. },
