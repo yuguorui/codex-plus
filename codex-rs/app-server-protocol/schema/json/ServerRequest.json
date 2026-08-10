@@ -567,6 +567,51 @@
       ],
       "type": "object"
     },
+    "ExtensionToolRequestApprovalParams": {
+      "properties": {
+        "allowForSessionLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approveLabel": {
+          "type": "string"
+        },
+        "denyLabel": {
+          "type": "string"
+        },
+        "header": {
+          "type": "string"
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toolName": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approveLabel",
+        "denyLabel",
+        "header",
+        "itemId",
+        "question",
+        "threadId",
+        "toolName",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "FileChange": {
       "oneOf": [
         {
@@ -1922,6 +1967,31 @@
         "params"
       ],
       "title": "Item/fileChange/requestApprovalRequest",
+      "type": "object"
+    },
+    {
+      "description": "Request approval from the user before running an extension tool (such as a dynamic workflow).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "item/extensionTool/requestApproval"
+          ],
+          "title": "Item/extensionTool/requestApprovalRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ExtensionToolRequestApprovalParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Item/extensionTool/requestApprovalRequest",
       "type": "object"
     },
     {

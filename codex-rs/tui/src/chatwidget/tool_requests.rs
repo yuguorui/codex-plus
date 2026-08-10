@@ -27,6 +27,18 @@ impl ChatWidget {
         );
     }
 
+    pub(crate) fn on_extension_tool_approval_request(
+        &mut self,
+        _id: String,
+        ev: ExtensionToolApprovalRequestEvent,
+    ) {
+        self.defer_or_handle(
+            ev,
+            InterruptManager::push_extension_tool_approval,
+            Self::handle_extension_tool_approval_now,
+        );
+    }
+
     /// Handle guardian review lifecycle events for the current thread.
     ///
     /// In-progress assessments temporarily own the live status footer so the
@@ -333,6 +345,34 @@ impl ChatWidget {
             .push_approval_request(request, &self.config.features);
         self.request_redraw();
         self.notify(Notification::EditApprovalRequested { subject });
+    }
+
+    pub(crate) fn handle_extension_tool_approval_now(
+        &mut self,
+        ev: ExtensionToolApprovalRequestEvent,
+    ) {
+        self.flush_answer_stream_with_separator();
+
+        let subject = if ev.header.trim().is_empty() {
+            ev.tool_name.clone()
+        } else {
+            ev.header.clone()
+        };
+        let request = ApprovalRequest::ExtensionTool(ExtensionToolApprovalRequest {
+            thread_id: self.thread_id.unwrap_or_default(),
+            thread_label: None,
+            id: ev.call_id,
+            tool_name: ev.tool_name,
+            header: ev.header,
+            question: ev.question,
+            approve_label: ev.approve_label,
+            deny_label: ev.deny_label,
+            allow_for_session_label: ev.allow_for_session_label,
+        });
+        self.bottom_pane
+            .push_approval_request(request, &self.config.features);
+        self.request_redraw();
+        self.notify(Notification::ExecApprovalRequested { subject });
     }
 
     pub(crate) fn handle_elicitation_request_now(

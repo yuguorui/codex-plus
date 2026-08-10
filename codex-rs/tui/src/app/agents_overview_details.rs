@@ -323,6 +323,9 @@ fn request_preview(request: &ServerRequest) -> Option<String> {
             params.reason.as_deref().or(params.command.as_deref())
         }
         ServerRequest::FileChangeRequestApproval { params, .. } => params.reason.as_deref(),
+        ServerRequest::ExtensionToolRequestApproval { params, .. } => {
+            Some(params.question.as_str())
+        }
         ServerRequest::PermissionsRequestApproval { params, .. } => params.reason.as_deref(),
         ServerRequest::McpServerElicitationRequest { params, .. } => match &params.request {
             McpServerElicitationRequest::Form { message, .. }

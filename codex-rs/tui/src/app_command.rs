@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
+use codex_app_server_protocol::ExtensionToolApprovalDecision;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::RequestId as AppServerRequestId;
@@ -150,6 +151,11 @@ pub(crate) enum AppCommand {
     PatchApproval {
         id: String,
         decision: FileChangeApprovalDecision,
+    },
+    ExtensionToolApproval {
+        id: String,
+        decision: ExtensionToolApprovalDecision,
+        reason: Option<String>,
     },
     ResolveElicitation {
         server_name: String,
@@ -308,6 +314,18 @@ impl AppCommand {
 
     pub(crate) fn patch_approval(id: String, decision: FileChangeApprovalDecision) -> Self {
         Self::PatchApproval { id, decision }
+    }
+
+    pub(crate) fn extension_tool_approval(
+        id: String,
+        decision: ExtensionToolApprovalDecision,
+        reason: Option<String>,
+    ) -> Self {
+        Self::ExtensionToolApproval {
+            id,
+            decision,
+            reason,
+        }
     }
 
     pub(crate) fn resolve_elicitation(

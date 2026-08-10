@@ -349,6 +349,11 @@ impl App {
         }
     }
 
+    pub(crate) fn viewing_workflow_agent_thread(&self) -> bool {
+        self.current_displayed_thread_id()
+            .is_some_and(|thread_id| self.agents().is_workflow_agent(thread_id))
+    }
+
     pub(super) fn ignore_same_thread_resume(
         &mut self,
         target_session: &crate::resume_picker::SessionTarget,
@@ -466,6 +471,22 @@ impl App {
                 };
                 Some(ThreadInteractiveRequest::Approval(
                     ApprovalRequest::ApplyPatch(approval),
+                ))
+            }
+            ServerRequest::ExtensionToolRequestApproval { params, .. } => {
+                let approval = ExtensionToolApprovalRequest {
+                    thread_id,
+                    thread_label,
+                    id: params.item_id.clone(),
+                    tool_name: params.tool_name.clone(),
+                    header: params.header.clone(),
+                    question: params.question.clone(),
+                    approve_label: params.approve_label.clone(),
+                    deny_label: params.deny_label.clone(),
+                    allow_for_session_label: params.allow_for_session_label.clone(),
+                };
+                Some(ThreadInteractiveRequest::Approval(
+                    ApprovalRequest::ExtensionTool(approval),
                 ))
             }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
@@ -1600,6 +1621,20 @@ impl App {
         &mut self,
         notification: &ServerNotification,
     ) {
+        if let ServerNotification::WorkflowProgress(notification) = notification {
+            let workflow_agent_thread_ids = notification
+                .progress
+                .iter()
+                .filter_map(workflow_agent_thread_id);
+            if self
+                .agents_mut()
+                .mark_workflow_agents(workflow_agent_thread_ids)
+            {
+                self.sync_active_agent_label();
+            }
+            return;
+        }
+
         if let Some(activity) =
             sub_agent_activity_item(notification).and_then(sub_agent_activity_display)
         {

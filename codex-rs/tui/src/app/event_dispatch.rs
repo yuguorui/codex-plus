@@ -1031,6 +1031,16 @@ impl App {
             AppEvent::FetchHooksList { target } => {
                 self.fetch_hooks_list(app_server, target);
             }
+            AppEvent::OpenWorkflowDetail { run_id } => {
+                self.chat_widget.open_workflow_detail(&run_id);
+            }
+            AppEvent::OpenWorkflowAgentDetail {
+                run_id,
+                agent_index,
+            } => {
+                self.chat_widget
+                    .open_workflow_agent_detail(run_id, agent_index);
+            }
             AppEvent::OpenMarketplaceAddPrompt => {
                 self.chat_widget.open_marketplace_add_prompt();
             }
@@ -2168,6 +2178,32 @@ impl App {
                         self.keymap.pager.clone(),
                     ));
                 }
+                ApprovalRequest::ExtensionTool(request) => {
+                    let _ = tui.enter_alt_screen();
+                    let mut lines = Vec::new();
+                    if let Some(thread_label) = request.thread_label {
+                        lines.push(Line::from(vec!["Thread: ".into(), thread_label.bold()]));
+                        lines.push(Line::from(""));
+                    }
+                    lines.extend(
+                        request
+                            .question
+                            .lines()
+                            .map(|line| Line::from(line.to_string())),
+                    );
+                    let title = if request.header.eq_ignore_ascii_case("workflow")
+                        || request.tool_name.eq_ignore_ascii_case("workflow")
+                    {
+                        "W O R K F L O W".to_string()
+                    } else {
+                        "A P P R O V A L".to_string()
+                    };
+                    self.overlay = Some(Overlay::new_static_with_renderables(
+                        vec![Box::new(Paragraph::new(lines).wrap(Wrap { trim: false }))],
+                        title,
+                        self.keymap.pager.clone(),
+                    ));
+                }
                 ApprovalRequest::Exec(request) => {
                     let _ = tui.enter_alt_screen();
                     let full_cmd = strip_bash_lc_and_escape(&request.command);
@@ -2506,6 +2542,10 @@ impl App {
             | AppEvent::SyntaxThemeSelected { .. }
             | AppEvent::KeymapCaptured { .. }
             | AppEvent::KeymapCleared { .. }
+            | AppEvent::OpenWorkflows
+            | AppEvent::StopWorkflow { .. }
+            | AppEvent::SkipWorkflowAgent { .. }
+            | AppEvent::RetryWorkflowAgent { .. }
             | AppEvent::YearRecap(..) => {
                 return Ok(Dispatch::Legacy(Box::new(LegacyEvent {
                     event,
