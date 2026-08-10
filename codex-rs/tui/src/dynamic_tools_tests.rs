@@ -408,7 +408,10 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
                 )},
             {"type": "functionCallOutput", "id": "handoff", "name": "handoff_thread",
                 "namespace": "codex_app", "kind": "delegation",
-                "output": delegated_prompt("source-5", "Continue <review>")}
+                "output": delegated_prompt("source-5", "Continue <review>")},
+            {"type": "workflowInputAnalysis", "id": "workflow-input-1"},
+            {"type": "workflowResultRead", "id": "workflow-result-1", "runId": "wf_test",
+                "status": "completed"}
         ]
     }))?;
 
@@ -452,7 +455,10 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
             {"type": "functionCallOutput", "id": "compact", "name": "assign", "namespace": "tasks",
                 "prompt": "Check <main> & report"},
             {"type": "functionCallOutput", "id": "handoff", "name": "handoff_thread",
-                "namespace": "codex_app", "prompt": "Continue <review>"}
+                "namespace": "codex_app", "prompt": "Continue <review>"},
+            {"type": "workflowInputAnalysis", "id": "workflow-input-1"},
+            {"type": "workflowResultRead", "id": "workflow-result-1", "runId": "wf_test",
+                "status": "completed"}
         ])
     );
 

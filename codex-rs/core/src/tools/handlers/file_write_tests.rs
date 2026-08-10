@@ -12,11 +12,7 @@ use tokio::sync::Mutex;
 
 #[test]
 fn write_args_map_to_create_shape() {
-    let args = FileEditArgs::for_write(
-        "/tmp/example.txt".to_string(),
-        None,
-        "hello\n".to_string(),
-    );
+    let args = FileEditArgs::for_write("/tmp/example.txt".to_string(), None, "hello\n".to_string());
 
     assert_eq!(args.file_path, "/tmp/example.txt");
     assert_eq!(args.old_string, "");
