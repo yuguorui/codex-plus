@@ -824,6 +824,9 @@ pub(super) async fn submission_loop(
             op = ?sub.op,
             "Submission"
         );
+        if sess.is_closing() {
+            break;
+        }
         let dispatch_span = submission_dispatch_span(&sub);
         let should_exit = async {
             let op = match sub.op {
@@ -1080,6 +1083,17 @@ pub(super) async fn submission_loop(
                     false
                 }
                 Op::PatchApproval { id, decision } => {
+                    sess.notify_approval(&id, decision).await;
+                    false
+                }
+                Op::ExtensionToolApproval {
+                    id,
+                    decision: ReviewDecision::Abort,
+                } => {
+                    cancel_patch_approval(&sess, &id, /*expected_turn_id*/ None).await;
+                    false
+                }
+                Op::ExtensionToolApproval { id, decision } => {
                     sess.notify_approval(&id, decision).await;
                     false
                 }

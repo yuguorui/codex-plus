@@ -390,7 +390,9 @@ impl EventProcessorWithJsonOutput {
             | ThreadItemPayload::Plan { .. }
             | ThreadItemPayload::EnteredReviewMode { .. }
             | ThreadItemPayload::ExitedReviewMode { .. }
-            | ThreadItemPayload::ContextCompaction { .. } => None,
+            | ThreadItemPayload::ContextCompaction { .. }
+            | ThreadItemPayload::WorkflowInputAnalysis(_)
+            | ThreadItemPayload::WorkflowResultRead(_) => None,
         }
     }
 
