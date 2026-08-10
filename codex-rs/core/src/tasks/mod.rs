@@ -296,6 +296,11 @@ impl Session {
             })
         };
         self.end_cloud_plugin_prewarm_idle();
+        if self.is_closing() {
+            return TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::ServerDraining,
+            };
+        }
         self.activate_plugin_selection(&turn_context).await;
         // Inherited or recovered roots are applied before task start. Otherwise this
         // task owns its turn, including background work. Later mail cannot change it.
@@ -351,6 +356,11 @@ impl Session {
         .await;
 
         let mut active = self.active_turn.lock().await;
+        if self.is_closing() {
+            return TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::ServerDraining,
+            };
+        }
         // Shutdown closes registration before taking this same lock to abort active work.
         if self.turn_starts_closed() {
             return TurnInputSubmission::NotSubmitted {
@@ -526,6 +536,13 @@ impl Session {
         self: &Arc<Self>,
         sub_id: String,
     ) {
+        if self.is_closing() {
+            return;
+        }
+        if !self.input_queue.has_pending_mailbox_items() {
+            return;
+        }
+
         let Some(reservation) = self.reserve_pending_work_turn().await else {
             return;
         };
@@ -1054,6 +1071,24 @@ impl Session {
             .unified_exec_manager
             .terminate_all_processes(/*graceful*/ true)
             .await;
+    }
+
+    pub(crate) async fn has_live_tracked_processes(&self) -> bool {
+        !self.list_background_terminals().await.is_empty()
+    }
+
+    pub(crate) async fn model_stream_active(&self) -> bool {
+        let turn_timing_state = {
+            let active_turn = self.active_turn.lock().await;
+            active_turn
+                .as_ref()
+                .and_then(ActiveTurn::task)
+                .map(|task| Arc::clone(&task.turn_context.turn_timing_state))
+        };
+        let Some(turn_timing_state) = turn_timing_state else {
+            return false;
+        };
+        turn_timing_state.sampling_active().await
     }
 
     pub(crate) async fn list_background_terminals(&self) -> Vec<BackgroundTerminalInfo> {

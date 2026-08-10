@@ -490,6 +490,66 @@ impl Session {
         self.record_conversation_items(turn_context, turn_context.model_info(), &items)
             .await;
     }
+
+    /// Queues an identified item for an active turn, or durably records it while idle.
+    ///
+    /// A queued item returns `false` until a turn has recorded and flushed it. Repeated
+    /// calls with the same item ID are deduplicated in both pending input and history.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "the active-turn decision and identified history insertion must remain atomic"
+    )]
+    pub(crate) async fn inject_no_new_turn_once(&self, item: ResponseItem) -> bool {
+        let Some(item_id) = item.id().cloned() else {
+            return false;
+        };
+        let (mut active, state) = self.lock_active_with(&self.state).await;
+        let already_recorded = state
+            .history
+            .raw_items()
+            .any(|recorded| recorded.id() == Some(&item_id));
+        drop(state);
+        if already_recorded {
+            drop(active);
+            self.input_queue
+                .release_identified_response_item(&item_id)
+                .await;
+            return self.flush_rollout().await.is_ok();
+        }
+        if !self
+            .input_queue
+            .reserve_identified_response_item(item_id.clone())
+            .await
+        {
+            return false;
+        }
+        if let Some(queue) = active.as_mut().and_then(ActiveTurn::input_mut) {
+            self.input_queue.enqueue_and_notify(
+                queue,
+                [PendingTurnInput::ResponseItem(ResponseItemEnvelope::new(
+                    item,
+                ))],
+            );
+            return false;
+        }
+        let finishing = active.as_ref().and_then(ActiveTurn::input_barrier);
+        drop(active);
+        if let Some(finishing) = finishing {
+            finishing.cancelled().await;
+        }
+
+        let turn_context = self.new_default_turn().await;
+        self.record_conversation_items(
+            &turn_context,
+            turn_context.model_info(),
+            std::slice::from_ref(&item),
+        )
+        .await;
+        self.input_queue
+            .release_identified_response_item(&item_id)
+            .await;
+        self.flush_rollout().await.is_ok()
+    }
 }
 
 #[cfg(test)]
