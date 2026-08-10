@@ -161,6 +161,7 @@ mod user_verification;
 mod user_verification_response;
 mod voice_backend;
 pub use voice_backend::cli_voice_gateway;
+mod workflow_events;
 
 pub use crate::code_mode_host::AppServerCodeModeHostArgs;
 pub use crate::code_mode_host::CodeModeHostTransport;
