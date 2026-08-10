@@ -10,6 +10,7 @@ use crate::multi_agents;
 use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::WebSearchAction;
+use codex_app_server_protocol::WorkflowResultReadStatus;
 use codex_utils_path_uri::LegacyAppPathString;
 use ratatui::style::Stylize as _;
 use std::path::Path;
@@ -126,6 +127,26 @@ pub(super) fn cells(item: ThreadItemPayload, cwd: &Path) -> TranscriptCells {
             if let Some(cell) = history_cell::DynamicToolCallCell::from_item(item) {
                 cells.push(Arc::new(cell));
             }
+        }
+        ThreadItemPayload::WorkflowInputAnalysis(_) => {
+            cells.push(Arc::new(PlainHistoryCell::new(vec![
+                "workflow inputs analyzed".dim().into(),
+            ])));
+        }
+        ThreadItemPayload::WorkflowResultRead(item) => {
+            let action = match item.status {
+                WorkflowResultReadStatus::InProgress => "workflow result read in progress",
+                WorkflowResultReadStatus::Completed => "workflow result read",
+                WorkflowResultReadStatus::Failed => "workflow result read failed",
+            };
+            let run_id = item
+                .run_id
+                .as_deref()
+                .map(|run_id| format!(": {run_id}"))
+                .unwrap_or_default();
+            cells.push(Arc::new(PlainHistoryCell::new(vec![
+                format!("{action}{run_id}").dim().into(),
+            ])));
         }
         ThreadItemPayload::UserMessage { .. }
         | ThreadItemPayload::AgentMessage { .. }

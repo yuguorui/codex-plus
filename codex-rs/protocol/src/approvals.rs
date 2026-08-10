@@ -525,6 +525,29 @@ pub struct ApplyPatchApprovalRequestEvent {
     pub grant_root: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
+pub struct ExtensionToolApprovalRequestEvent {
+    /// Responses API call id for the associated extension tool call.
+    pub call_id: String,
+    /// Turn ID that this approval belongs to.
+    #[serde(default)]
+    pub turn_id: String,
+    /// Extension tool name (for example, `Workflow`).
+    pub tool_name: String,
+    /// Short dialog header (for example, `Workflow`).
+    pub header: String,
+    /// Human-readable review summary and preview shown in the approval dialog.
+    pub question: String,
+    /// Label for approving the action once (for example, `Run workflow`).
+    pub approve_label: String,
+    /// Label for declining the action (for example, `Cancel`).
+    pub deny_label: String,
+    /// Optional description of the scope remembered when approved for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub allow_for_session_label: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

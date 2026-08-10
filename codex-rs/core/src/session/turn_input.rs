@@ -971,7 +971,7 @@ impl Session {
     )]
     pub(crate) async fn reserve_pending_work_turn(&self) -> Option<PendingWorkTurnReservation> {
         let mut active_turn = self.active_turn.lock().await;
-        if active_turn.is_some() || self.turn_starts_closed() {
+        if active_turn.is_some() || self.turn_starts_closed() || self.is_closing() {
             return None;
         }
         let from_recorded_mail = !self.input_queue.has_pending_mailbox_items();
@@ -1105,6 +1105,10 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "active turn checks and turn state updates must remain atomic"
+    )]
     async fn admit_offer(
         self: &Arc<Self>,
         mut offer: TurnOffer,
@@ -1138,7 +1142,8 @@ impl Session {
                 } else {
                     (self.active_turn.lock().await, None)
                 };
-                let slot = active.as_ref().map(|turn| Arc::downgrade(&turn.turn_state));
+                let turn_state = active.as_ref().map(|turn| Arc::clone(&turn.turn_state));
+                let slot = turn_state.as_ref().map(Arc::downgrade);
                 if let Some(interrupt) = active
                     .as_ref()
                     .and_then(|turn| turn.sampling_interrupt.as_ref())
@@ -1158,13 +1163,19 @@ impl Session {
                         .take()
                         .filter(|(target, _)| Weak::ptr_eq(target, &slot))
                     {
-                        break self.commit_steer(
-                            running,
-                            offer,
-                            input,
-                            realtime.as_deref_mut(),
-                            dispatch_span,
-                        )?;
+                        let turn_state = turn_state
+                            .as_ref()
+                            .expect("a running turn belongs to a turn with state");
+                        break self
+                            .commit_steer(
+                                running,
+                                turn_state,
+                                offer,
+                                input,
+                                realtime.as_deref_mut(),
+                                dispatch_span,
+                            )
+                            .await?;
                     }
                     if cyber_fallback::is_retrying(&running.turn_context) {
                         return Err(cyber_fallback::steer_error());
@@ -1214,9 +1225,10 @@ impl Session {
     }
 
     /// Publish the input, metadata and handoff together while the turn is locked.
-    fn commit_steer(
+    async fn commit_steer(
         &self,
         running: &mut RunningTurn,
+        turn_state: &Arc<Mutex<TurnState>>,
         offer: TurnOffer,
         pending: Option<TurnInput>,
         realtime: Option<&mut RealtimeHistoryState>,
@@ -1253,6 +1265,9 @@ impl Session {
         }
         let user_steer =
             matches!(&input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user());
+        if matches!(&input, TurnInput::UserInput { .. }) {
+            turn_state.lock().await.mark_user_input_activity_observed();
+        }
         let queue = &mut running.pending_input;
         // Keep the steer and its delivery hold in the same batch, even if
         // verification opens after the message arrives.

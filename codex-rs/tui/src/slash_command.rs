@@ -47,6 +47,8 @@ pub enum SlashCommand {
     Persistent,
     Agents,
     Dot,
+    Workflows,
+    Agent,
     Side,
     Btw,
     Copy,
@@ -158,8 +160,11 @@ impl SlashCommand {
             SlashCommand::Goal => "set or view the goal for a long-running task",
             SlashCommand::Dot => "open your Dot conversation",
             SlashCommand::Agents => "open the agent command center",
-            SlashCommand::MultiAgents => "switch between this session's subagents",
-            SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
+            SlashCommand::Workflows => "view and control dynamic workflow runs",
+            SlashCommand::Agent | SlashCommand::MultiAgents => "switch the active agent thread",
+            SlashCommand::Side | SlashCommand::Btw => {
+                "start a side conversation in an ephemeral fork"
+            }
             SlashCommand::Permissions => "choose what Codex is allowed to do",
             SlashCommand::Keymap => "remap TUI shortcuts",
             SlashCommand::Vim => "toggle Vim mode for the composer",
@@ -341,6 +346,7 @@ impl SlashCommand {
             | SlashCommand::Goal
             | SlashCommand::Persistent
             | SlashCommand::Voice
+            | SlashCommand::Workflows
             | SlashCommand::Mcp
             | SlashCommand::Apps
             | SlashCommand::Plugins
@@ -356,6 +362,7 @@ impl SlashCommand {
             | SlashCommand::Rollout
             | SlashCommand::TestApproval
             | SlashCommand::Dot
+            | SlashCommand::Agent
             | SlashCommand::Agents
             | SlashCommand::MultiAgents
             | SlashCommand::Config

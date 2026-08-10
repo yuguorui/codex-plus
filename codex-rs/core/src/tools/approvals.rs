@@ -15,6 +15,8 @@ use crate::sandboxing::SandboxPermissions;
 use crate::session::NetworkApprovalTurn;
 use crate::session::command_approval::CommandApproval;
 use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+use crate::tools::events::truncate_rejection_message;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::runtimes::apply_patch::ApplyPatchApprovalKey;
 use crate::tools::runtimes::unified_exec::UnifiedExecApprovalKey;
@@ -30,6 +32,7 @@ use codex_otel::ToolDecisionSource;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::approvals::ExecPolicyAmendment;
+use codex_protocol::approvals::ExtensionToolApprovalRequestEvent;
 use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::approvals::NetworkApprovalProtocol;
 use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
@@ -43,16 +46,22 @@ use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::NetworkPolicyRuleAction;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_permissions::RequestPermissionProfile;
+use codex_tools::ToolApprovalDenialSource;
+use codex_tools::ToolApprovalOutcome;
+use codex_tools::ToolApprovalRequest;
 use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::RegisteredPath;
+use codex_utils_string::truncate_middle_with_token_budget;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 use tracing::warn;
+
+const EXTENSION_REJECTION_MAX_TOKENS: usize = 800;
 
 #[derive(Clone)]
 pub(crate) struct ApprovalContext {
@@ -156,6 +165,18 @@ pub(crate) enum ApprovalAction {
         #[serde(skip_serializing)]
         prompt_permissions: Option<(String, Arc<codex_file_system::FileSystemSandboxContext>)>,
     },
+    ExtensionTool {
+        id: String,
+        environment_id: String,
+        tool_name: String,
+        #[serde(skip_serializing)]
+        hook_tool_name: HookToolName,
+        #[serde(skip_serializing)]
+        prompt: ToolApprovalRequest,
+        action: serde_json::Value,
+        #[serde(skip_serializing)]
+        artifact: Option<codex_tools::ToolApprovalArtifact>,
+    },
     NetworkAccess {
         id: String,
         turn_id: String,
@@ -182,10 +203,40 @@ pub(crate) enum ApprovalAction {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
+pub(crate) struct ExtensionToolApprovalKey {
+    pub(crate) environment_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) scope_key: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum ApprovalCacheKey {
     ExecCommand(UnifiedExecApprovalKey),
     ApplyPatch(ApplyPatchApprovalKey),
+    ExtensionTool(ExtensionToolApprovalKey),
+}
+
+fn extension_tool_approval_scope(tool_name: &str, action: &serde_json::Value) -> (String, String) {
+    let origin = action.get("origin").and_then(serde_json::Value::as_str);
+    if origin != Some("inline")
+        && let Some(name) = action
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        return (format!("workflow:{name}"), format!("workflow `{name}`"));
+    }
+    if let Some(sha) = action
+        .get("definitionSha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())
+    {
+        return (format!("workflow-sha:{sha}"), "this workflow".to_string());
+    }
+    (format!("tool:{tool_name}"), tool_name.to_string())
 }
 
 impl ApprovalAction {
@@ -195,6 +246,7 @@ impl ApprovalAction {
             | Self::WriteStdin { environment_id, .. }
             | Self::ApplyPatch { environment_id, .. }
             | Self::McpToolCall { environment_id, .. }
+            | Self::ExtensionTool { environment_id, .. }
             | Self::NetworkAccess { environment_id, .. }
             | Self::RequestPermissions { environment_id, .. } => environment_id,
         }
@@ -263,6 +315,15 @@ impl ApprovalAction {
                     .clone()
                     .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
             },
+            Self::ExtensionTool {
+                hook_tool_name,
+                action,
+                ..
+            } => PermissionRequestPayload {
+                tool_name: hook_tool_name.clone(),
+                tool_cwd: None,
+                tool_input: action.clone(),
+            },
             Self::NetworkAccess {
                 hook_command,
                 target,
@@ -327,6 +388,19 @@ impl ApprovalAction {
             | Self::NetworkAccess { .. }
             | Self::RequestPermissions { .. }
             | Self::WriteStdin { .. } => Vec::new(),
+            Self::ExtensionTool {
+                environment_id,
+                tool_name,
+                action,
+                ..
+            } => {
+                let (scope_key, _) = extension_tool_approval_scope(tool_name, action);
+                vec![ApprovalCacheKey::ExtensionTool(ExtensionToolApprovalKey {
+                    environment_id: environment_id.clone(),
+                    tool_name: tool_name.clone(),
+                    scope_key,
+                })]
+            }
             Self::ApplyPatch {
                 environment_id,
                 files,
@@ -442,6 +516,39 @@ impl ApprovalAction {
                 annotations,
                 prompt_permissions,
             },
+            Self::ExtensionTool {
+                id,
+                tool_name,
+                action,
+                artifact,
+                ..
+            } => {
+                let Some(artifact) = artifact else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "extension automatic review requires a content-addressed artifact",
+                    ));
+                };
+                if !artifact.has_valid_sha256() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "extension approval artifact failed SHA-256 verification",
+                    ));
+                }
+                let artifact_action: serde_json::Value =
+                    serde_json::from_str(artifact.contents()).map_err(std::io::Error::other)?;
+                if artifact_action != action {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "extension approval artifact does not match the requested action",
+                    ));
+                }
+                crate::guardian::GuardianApprovalRequest::ExtensionTool {
+                    id,
+                    tool_name,
+                    artifact: crate::guardian::GuardianApprovalArtifact::new(artifact),
+                }
+            }
             Self::NetworkAccess {
                 id,
                 turn_id,
@@ -543,6 +650,54 @@ impl ApprovalResolution {
             decision => Ok(decision),
         }
     }
+
+    fn into_extension_outcome(self, model_info: &ModelInfo) -> ToolApprovalOutcome {
+        let denial_source = match self.source {
+            ApprovalResolutionSource::Hook => ToolApprovalDenialSource::Configuration,
+            ApprovalResolutionSource::Guardian => ToolApprovalDenialSource::AutomaticReviewer,
+            ApprovalResolutionSource::User => ToolApprovalDenialSource::User,
+        };
+        match self.decision {
+            ReviewDecision::Approved
+            | ReviewDecision::ApprovedExecpolicyAmendment { .. }
+            | ReviewDecision::ApprovedForSession
+            | ReviewDecision::ApprovedMcpPolicyAmendment => ToolApprovalOutcome::Approved,
+            ReviewDecision::NetworkPolicyAmendment {
+                network_policy_amendment,
+            } => match network_policy_amendment.action {
+                NetworkPolicyRuleAction::Allow => ToolApprovalOutcome::Approved,
+                NetworkPolicyRuleAction::Deny => ToolApprovalOutcome::Denied {
+                    rejection: "approval denied by network policy".to_string(),
+                    source: denial_source,
+                },
+            },
+            ReviewDecision::Denied { rejection } => ToolApprovalOutcome::Denied {
+                rejection: truncate_extension_rejection(&rejection),
+                source: denial_source,
+            },
+            ReviewDecision::TimedOut => ToolApprovalOutcome::TimedOut {
+                rejection: truncate_extension_rejection(
+                    &ResolvedModelMessages::from_model(model_info)
+                        .auto_review()
+                        .timeout_instructions,
+                ),
+            },
+            ReviewDecision::Abort => {
+                let reason = match self.source {
+                    ApprovalResolutionSource::Hook => "approval was cancelled by configuration",
+                    ApprovalResolutionSource::Guardian => "automatic approval review was cancelled",
+                    ApprovalResolutionSource::User => "approval was cancelled by the user",
+                };
+                ToolApprovalOutcome::Cancelled {
+                    reason: reason.to_string(),
+                }
+            }
+        }
+    }
+}
+
+fn truncate_extension_rejection(rejection: &str) -> String {
+    truncate_middle_with_token_budget(rejection, EXTENSION_REJECTION_MAX_TOKENS).0
 }
 
 impl Session {
@@ -615,7 +770,102 @@ impl Session {
         }
         let is_mcp_tool_call = matches!(action, ApprovalAction::McpToolCall { .. });
         let is_network_approval = matches!(action, ApprovalAction::NetworkAccess { .. });
-        let permission_request_run_id = match action {
+        let resolution = self
+            .resolve_approval_with_user_prompt(action, ctx, user_prompt)
+            .await;
+        let source = Some(resolution.source);
+        let cancellation_reason = resolution.cancellation_reason;
+        if is_mcp_tool_call && resolution.decision == ReviewDecision::ApprovedMcpPolicyAmendment {
+            return ApprovalResult {
+                result: Ok(resolution.decision),
+                source,
+                cancellation_reason,
+            };
+        }
+        if is_network_approval {
+            match (&resolution.decision, resolution.source) {
+                (
+                    ReviewDecision::NetworkPolicyAmendment {
+                        network_policy_amendment,
+                    },
+                    _,
+                ) if network_policy_amendment.action == NetworkPolicyRuleAction::Deny => {
+                    return ApprovalResult {
+                        result: Ok(resolution.decision),
+                        source,
+                        cancellation_reason,
+                    };
+                }
+                (ReviewDecision::Abort, ApprovalResolutionSource::Guardian) => {
+                    return ApprovalResult {
+                        result: Err(ToolError::Rejected(
+                            "automatic approval review was cancelled".to_string(),
+                        )),
+                        source,
+                        cancellation_reason,
+                    };
+                }
+                _ => {}
+            }
+        }
+        ApprovalResult {
+            result: resolution.into_tool_result(&ctx.review_context.model_info),
+            source,
+            cancellation_reason,
+        }
+    }
+
+    pub(crate) async fn request_extension_tool_approval(
+        self: &Arc<Self>,
+        action: ApprovalAction,
+        ctx: ApprovalContext,
+    ) -> ToolApprovalOutcome {
+        debug_assert!(matches!(&action, ApprovalAction::ExtensionTool { .. }));
+        self.resolve_approval(action, &ctx)
+            .await
+            .into_extension_outcome(&ctx.review_context.model_info)
+    }
+
+    pub(crate) async fn request_extension_tool_user_approval(
+        self: &Arc<Self>,
+        request: ToolApprovalRequest,
+        ctx: ApprovalContext,
+    ) -> ToolApprovalOutcome {
+        let resolution = ApprovalResolution {
+            decision: request_extension_tool_user_decision(
+                self,
+                ctx.review_context.turn(),
+                &ctx.call_id,
+                &ctx.tool_name.name,
+                &request,
+                /*allow_for_session_label*/ None,
+            )
+            .await,
+            source: ApprovalResolutionSource::User,
+            cancellation_reason: None,
+        };
+        record_resolution(&ctx, &resolution);
+        resolution.into_extension_outcome(&ctx.review_context.model_info)
+    }
+
+    async fn resolve_approval(
+        self: &Arc<Self>,
+        action: ApprovalAction,
+        ctx: &ApprovalContext,
+    ) -> ApprovalResolution {
+        let user_prompt = self.request_user_approval(&action, ctx, /*command_approval*/ None);
+        self.resolve_approval_with_user_prompt(&action, ctx, user_prompt)
+            .await
+    }
+
+    async fn resolve_approval_with_user_prompt(
+        self: &Arc<Self>,
+        action: &ApprovalAction,
+        ctx: &ApprovalContext,
+        user_prompt: impl Future<Output = ApprovalResolution>,
+    ) -> ApprovalResolution {
+        let is_network_approval = matches!(&action, ApprovalAction::NetworkAccess { .. });
+        let permission_request_run_id = match &action {
             ApprovalAction::NetworkAccess { hook_run_id, .. } => hook_run_id.clone(),
             _ if ctx.retry_reason.is_some() => format!("{}:retry", ctx.call_id),
             _ => ctx.call_id.clone(),
@@ -666,46 +916,7 @@ impl Session {
         if !is_network_approval {
             record_resolution(ctx, &resolution);
         }
-        let source = Some(resolution.source);
-        let cancellation_reason = resolution.cancellation_reason;
-        if is_mcp_tool_call && resolution.decision == ReviewDecision::ApprovedMcpPolicyAmendment {
-            return ApprovalResult {
-                result: Ok(resolution.decision),
-                source,
-                cancellation_reason,
-            };
-        }
-        if is_network_approval {
-            match (&resolution.decision, resolution.source) {
-                (
-                    ReviewDecision::NetworkPolicyAmendment {
-                        network_policy_amendment,
-                    },
-                    _,
-                ) if network_policy_amendment.action == NetworkPolicyRuleAction::Deny => {
-                    return ApprovalResult {
-                        result: Ok(resolution.decision),
-                        source,
-                        cancellation_reason,
-                    };
-                }
-                (ReviewDecision::Abort, ApprovalResolutionSource::Guardian) => {
-                    return ApprovalResult {
-                        result: Err(ToolError::Rejected(
-                            "automatic approval review was cancelled".to_string(),
-                        )),
-                        source,
-                        cancellation_reason,
-                    };
-                }
-                _ => {}
-            }
-        }
-        ApprovalResult {
-            result: resolution.into_tool_result(&ctx.review_context.model_info),
-            source,
-            cancellation_reason,
-        }
+        resolution
     }
 
     async fn request_reviewer_approval(
@@ -986,6 +1197,28 @@ impl Session {
                 )
                 .await;
             }
+            ApprovalAction::ExtensionTool {
+                tool_name,
+                prompt,
+                action: action_payload,
+                ..
+            } => {
+                let (_, allow_for_session_label) =
+                    extension_tool_approval_scope(tool_name, action_payload);
+                let ask = || async {
+                    request_extension_tool_user_decision(
+                        self,
+                        ctx.review_context.turn(),
+                        &ctx.call_id,
+                        tool_name,
+                        prompt,
+                        Some(allow_for_session_label.clone()),
+                    )
+                    .await
+                };
+                with_cached_approval(&self.services, "extension_tool", action.cache_keys(), ask)
+                    .await
+            }
             ApprovalAction::NetworkAccess {
                 environment_id,
                 command,
@@ -1020,6 +1253,42 @@ impl Session {
             }
         };
         ApprovalResolution::user(decision)
+    }
+}
+
+async fn request_extension_tool_user_decision(
+    session: &Session,
+    turn: &TurnContext,
+    call_id: &str,
+    tool_name: &str,
+    request: &ToolApprovalRequest,
+    allow_for_session_label: Option<String>,
+) -> ReviewDecision {
+    let decision = session
+        .request_extension_tool_approval_event(
+            turn,
+            ExtensionToolApprovalRequestEvent {
+                call_id: call_id.to_string(),
+                turn_id: turn.sub_id.clone(),
+                tool_name: tool_name.to_string(),
+                header: request.header.clone(),
+                question: request.question.clone(),
+                approve_label: request.approve_label.clone(),
+                deny_label: request.deny_label.clone(),
+                allow_for_session_label,
+            },
+        )
+        .await;
+    match decision {
+        ReviewDecision::Denied { rejection } => {
+            let rejection = rejection.trim();
+            if rejection.is_empty() {
+                ReviewDecision::denied("rejected by user")
+            } else {
+                ReviewDecision::denied(truncate_rejection_message(rejection))
+            }
+        }
+        other => other,
     }
 }
 

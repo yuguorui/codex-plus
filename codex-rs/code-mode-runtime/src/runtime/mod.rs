@@ -8,12 +8,16 @@ mod timers;
 mod value;
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 
+use crate::StringCodeGeneration;
 use crate::TaskFailureHandler;
 use crate::ToolPreload;
 use crate::session_runtime::CreateCellRequest;
@@ -27,6 +31,8 @@ pub(crate) use event_channel::RuntimeEventReceiver;
 pub(crate) use event_channel::RuntimeEventSender;
 pub(crate) use event_channel::runtime_event_channel;
 use serde_json::Value as JsonValue;
+
+const HEAP_EMERGENCY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum RuntimeCommand {
@@ -88,6 +94,8 @@ pub(crate) fn spawn_runtime(
     event_tx: impl Into<RuntimeEventSender>,
     pending_mode: PendingRuntimeMode,
     task_failure_handler: Option<TaskFailureHandler>,
+    string_code_generation: StringCodeGeneration,
+    max_heap_size_bytes: Option<usize>,
 ) -> Result<
     (
         std_mpsc::Sender<RuntimeCommand>,
@@ -109,6 +117,8 @@ pub(crate) fn spawn_runtime(
         tool_preloads: request.tool_preloads,
         source: request.source,
         stored_values,
+        string_code_generation,
+        max_heap_size_bytes,
     };
 
     let runtime_handle = tokio::runtime::Handle::current();
@@ -154,6 +164,8 @@ struct RuntimeConfig {
     tool_preloads: &'static [ToolPreload],
     source: String,
     stored_values: HashMap<String, Arc<JsonValue>>,
+    string_code_generation: StringCodeGeneration,
+    max_heap_size_bytes: Option<usize>,
 }
 
 pub(super) struct RuntimeState {
@@ -184,8 +196,24 @@ fn run_runtime(
     isolate_handle_tx: std_mpsc::SyncSender<v8::IsolateHandle>,
     runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
 ) {
-    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    let mut heap_state: Option<Box<HeapLimitState>>;
+    let create_params = config
+        .max_heap_size_bytes
+        .map_or_else(v8::CreateParams::default, |limit| {
+            v8::CreateParams::default().heap_limits(0, limit)
+        });
+    let isolate = &mut v8::Isolate::new(create_params);
     let isolate_handle = isolate.thread_safe_handle();
+    heap_state = config.max_heap_size_bytes.map(|_| {
+        Box::new(HeapLimitState {
+            emergency_granted: AtomicBool::new(false),
+            isolate_handle: isolate_handle.clone(),
+        })
+    });
+    if let Some(state) = heap_state.as_mut() {
+        let state_ptr = (&mut **state as *mut HeapLimitState).cast::<c_void>();
+        isolate.add_near_heap_limit_callback(near_heap_limit, state_ptr);
+    }
     if isolate_handle_tx.send(isolate_handle).is_err() {
         return;
     }
@@ -193,6 +221,9 @@ fn run_runtime(
 
     v8::scope!(let scope, isolate);
     let context = v8::Context::new(scope, Default::default());
+    if config.string_code_generation == StringCodeGeneration::Deny {
+        context.set_allow_generation_from_strings(false);
+    }
     let scope = &mut v8::ContextScope::new(scope, context);
 
     scope.set_slot(RuntimeState {
@@ -219,10 +250,16 @@ fn run_runtime(
     let pending_promise = match module_loader::evaluate_main_module(scope, &config.source) {
         Ok(pending_promise) => pending_promise,
         Err(error_text) => {
+            let error_text = termination_error(scope, heap_state.as_deref()).unwrap_or(error_text);
             send_scope_result(scope, &event_tx, Some(error_text));
             return;
         }
     };
+
+    if let Some(error_text) = termination_error(scope, heap_state.as_deref()) {
+        send_scope_result(scope, &event_tx, Some(error_text));
+        return;
+    }
 
     match module_loader::completion_state(scope, pending_promise.as_ref()) {
         CompletionState::Completed { error_text } => {
@@ -242,6 +279,8 @@ fn run_runtime(
                 if let Err(error_text) =
                     module_loader::resolve_tool_response(scope, &id, Ok(result))
                 {
+                    let error_text =
+                        termination_error(scope, heap_state.as_deref()).unwrap_or(error_text);
                     send_scope_result(scope, &event_tx, Some(error_text));
                     return;
                 }
@@ -250,12 +289,16 @@ fn run_runtime(
                 if let Err(runtime_error) =
                     module_loader::resolve_tool_response(scope, &id, Err(error_text))
                 {
+                    let runtime_error =
+                        termination_error(scope, heap_state.as_deref()).unwrap_or(runtime_error);
                     send_scope_result(scope, &event_tx, Some(runtime_error));
                     return;
                 }
             }
             RuntimeCommand::TimeoutFired { id } => {
                 if let Err(runtime_error) = timers::invoke_timeout_callback(scope, id) {
+                    let runtime_error =
+                        termination_error(scope, heap_state.as_deref()).unwrap_or(runtime_error);
                     send_scope_result(scope, &event_tx, Some(runtime_error));
                     return;
                 }
@@ -264,6 +307,10 @@ fn run_runtime(
         }
 
         scope.perform_microtask_checkpoint();
+        if let Some(error_text) = termination_error(scope, heap_state.as_deref()) {
+            send_scope_result(scope, &event_tx, Some(error_text));
+            return;
+        }
         match module_loader::completion_state(scope, pending_promise.as_ref()) {
             CompletionState::Completed { error_text } => {
                 send_scope_result(scope, &event_tx, error_text);
@@ -278,6 +325,48 @@ fn run_runtime(
                 pending_promise = None;
             }
         }
+    }
+}
+
+struct HeapLimitState {
+    emergency_granted: AtomicBool,
+    isolate_handle: v8::IsolateHandle,
+}
+
+fn termination_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    heap_state: Option<&HeapLimitState>,
+) -> Option<String> {
+    let heap_exhausted =
+        heap_state.is_some_and(|state| state.emergency_granted.load(Ordering::Acquire));
+    if !heap_exhausted && !scope.is_execution_terminating() {
+        return None;
+    }
+    if scope
+        .get_slot::<RuntimeState>()
+        .is_some_and(|state| state.exit_requested)
+    {
+        return None;
+    }
+    if heap_exhausted {
+        Some("code mode memory limit exceeded".to_string())
+    } else {
+        Some("code mode execution terminated".to_string())
+    }
+}
+
+unsafe extern "C" fn near_heap_limit(
+    data: *mut c_void,
+    current_heap_limit: usize,
+    _initial_heap_limit: usize,
+) -> usize {
+    // SAFETY: the boxed state outlives the isolate that owns this callback.
+    let state = unsafe { &*(data.cast::<HeapLimitState>()) };
+    state.isolate_handle.terminate_execution();
+    if state.emergency_granted.swap(true, Ordering::AcqRel) {
+        current_heap_limit
+    } else {
+        current_heap_limit.saturating_add(HEAP_EMERGENCY_BYTES)
     }
 }
 
@@ -348,6 +437,7 @@ mod tests {
     use super::RuntimeEvent;
     use super::spawn_runtime;
     use super::spawn_supervised_runtime_thread;
+    use crate::StringCodeGeneration;
     use crate::session_runtime::OutputItem;
 
     fn execute_request(source: &str) -> CreateCellRequest {
@@ -357,6 +447,8 @@ mod tests {
             tool_preloads: &[],
             source: source.to_string(),
             output_truncation: codex_code_mode_protocol::CodeModeOutputTruncation::Client,
+            string_code_generation: StringCodeGeneration::Allow,
+            max_heap_size_bytes: None,
         }
     }
 
@@ -432,6 +524,8 @@ text("continued after cancellation");
                 event_tx,
                 PendingRuntimeMode::Continue,
                 /*task_failure_handler*/ None,
+                StringCodeGeneration::Allow,
+                /*max_heap_size_bytes*/ None,
             )
             .unwrap();
 
@@ -483,6 +577,8 @@ await new Promise(() => {});
             event_tx,
             PendingRuntimeMode::PauseUntilResumed,
             /*task_failure_handler*/ None,
+            StringCodeGeneration::Allow,
+            /*max_heap_size_bytes*/ None,
         )
         .unwrap();
 
@@ -551,6 +647,8 @@ setTimeout(() => text("late"), 3_600_000);
             event_tx,
             PendingRuntimeMode::Continue,
             /*task_failure_handler*/ None,
+            StringCodeGeneration::Allow,
+            /*max_heap_size_bytes*/ None,
         )
         .unwrap();
 

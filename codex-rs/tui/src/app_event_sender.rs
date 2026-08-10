@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use crate::app_command::AppCommand;
 use crate::app_command::UserVerificationResponse;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
+use codex_app_server_protocol::ExtensionToolApprovalDecision;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::RequestId as AppServerRequestId;
@@ -331,6 +332,19 @@ impl AppEventSender {
         self.send(AppEvent::SubmitThreadOp {
             thread_id,
             op: AppCommand::patch_approval(id, decision),
+        });
+    }
+
+    pub(crate) fn extension_tool_approval(
+        &self,
+        thread_id: ThreadId,
+        id: String,
+        decision: ExtensionToolApprovalDecision,
+        reason: Option<String>,
+    ) {
+        self.send(AppEvent::SubmitThreadOp {
+            thread_id,
+            op: AppCommand::extension_tool_approval(id, decision, reason),
         });
     }
 

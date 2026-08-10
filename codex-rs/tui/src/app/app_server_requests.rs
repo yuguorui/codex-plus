@@ -9,6 +9,7 @@ use crate::history_cell;
 use codex_app_server_client::AppServerReplyHandle;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::CommandExecutionRequestApprovalResponse;
+use codex_app_server_protocol::ExtensionToolRequestApprovalResponse;
 use codex_app_server_protocol::FileChangeRequestApprovalResponse;
 use codex_app_server_protocol::McpServerElicitationRequest;
 use codex_app_server_protocol::McpServerElicitationRequestResponse;
@@ -39,6 +40,10 @@ pub(crate) enum ResolvedAppServerRequest {
         id: String,
     },
     FileChangeApproval {
+        thread_id: String,
+        id: String,
+    },
+    ExtensionToolApproval {
         thread_id: String,
         id: String,
     },
@@ -84,6 +89,7 @@ impl BufferedServerRequest {
 pub(super) struct PendingAppServerRequests {
     exec_approvals: HashMap<(String, String), PendingServerRequest>,
     file_change_approvals: HashMap<(String, String), PendingServerRequest>,
+    extension_tool_approvals: HashMap<(String, String), PendingServerRequest>,
     permissions_approvals: HashMap<(String, AppServerRequestId), PendingServerRequest>,
     user_inputs: HashMap<(String, AppServerRequestId), PendingUserInputRequest>,
     mcp_requests: HashMap<McpRequestKey, PendingServerRequest>,
@@ -112,6 +118,8 @@ impl PendingAppServerRequests {
     pub(super) fn retain_replayable_requests(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.exec_approvals.retain(|(thread, _), _| keep(thread));
         self.file_change_approvals
+            .retain(|(thread, _), _| keep(thread));
+        self.extension_tool_approvals
             .retain(|(thread, _), _| keep(thread));
         self.permissions_approvals
             .retain(|(thread, _), _| keep(thread));
@@ -168,6 +176,16 @@ impl PendingAppServerRequests {
             }
             ServerRequest::FileChangeRequestApproval { request_id, params } => {
                 self.file_change_approvals.insert(
+                    (
+                        Self::canonical_thread_id(&params.thread_id),
+                        params.item_id.clone(),
+                    ),
+                    pending(request_id),
+                );
+                None
+            }
+            ServerRequest::ExtensionToolRequestApproval { request_id, params } => {
+                self.extension_tool_approvals.insert(
                     (
                         Self::canonical_thread_id(&params.thread_id),
                         params.item_id.clone(),
@@ -388,6 +406,27 @@ impl PendingAppServerRequests {
                     })
                 })
                 .transpose()?,
+            AppCommand::ExtensionToolApproval {
+                id,
+                decision,
+                reason,
+            } => self
+                .extension_tool_approvals
+                .remove(&(thread_id.clone(), id.clone()))
+                .map(|request| {
+                    Ok::<PendingResolution, String>(PendingResolution {
+                        request,
+                        history: None,
+                        result: serde_json::to_value(ExtensionToolRequestApprovalResponse {
+                            decision: *decision,
+                            reason: reason.clone(),
+                        })
+                        .map_err(|err| {
+                            format!("failed to serialize extension tool approval response: {err}")
+                        })?,
+                    })
+                })
+                .transpose()?,
             AppCommand::RequestPermissionsResponse { id, response } => self
                 .permissions_approvals
                 .remove(&(thread_id.clone(), id.clone()))
@@ -501,6 +540,23 @@ impl PendingAppServerRequests {
             });
         }
 
+        if let Some(key) = self
+            .extension_tool_approvals
+            .iter()
+            .find_map(|(key, value)| {
+                (key.0 == thread_id && &value.request_id == request_id).then(|| key.clone())
+            })
+        {
+            self.extension_tool_approvals.remove(&key);
+            return Some(ResolvedThreadAppServerRequest {
+                thread_id: key.0.clone(),
+                request: ResolvedAppServerRequest::ExtensionToolApproval {
+                    thread_id: key.0,
+                    id: key.1,
+                },
+            });
+        }
+
         let key = (thread_id.clone(), request_id.clone());
         if self.permissions_approvals.remove(&key).is_some() {
             return Some(ResolvedThreadAppServerRequest {
@@ -565,6 +621,13 @@ impl PendingAppServerRequests {
             }
             ServerRequest::FileChangeRequestApproval { request_id, params } => self
                 .file_change_approvals
+                .get(&(
+                    Self::canonical_thread_id(&params.thread_id),
+                    params.item_id.clone(),
+                ))
+                .filter(|pending| &pending.request_id == request_id),
+            ServerRequest::ExtensionToolRequestApproval { request_id, params } => self
+                .extension_tool_approvals
                 .get(&(
                     Self::canonical_thread_id(&params.thread_id),
                     params.item_id.clone(),
@@ -1083,6 +1146,44 @@ mod tests {
 
         assert_eq!(resolution.request_id, AppServerRequestId::Integer(13));
         assert_eq!(resolution.result, json!({ "decision": "cancel" }));
+    }
+
+    #[test]
+    fn resolves_extension_tool_approval_through_app_server_request_id() {
+        let mut pending = PendingAppServerRequests::default();
+        assert_eq!(
+            pending.note_server_request(&ServerRequest::ExtensionToolRequestApproval {
+                request_id: AppServerRequestId::Integer(14),
+                params: codex_app_server_protocol::ExtensionToolRequestApprovalParams {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    item_id: "wf-1".to_string(),
+                    tool_name: "Workflow".to_string(),
+                    header: "Workflow".to_string(),
+                    question: "Run workflow?".to_string(),
+                    approve_label: "Run workflow".to_string(),
+                    deny_label: "Cancel".to_string(),
+                    allow_for_session_label: Some("this workflow".to_string()),
+                },
+            }),
+            None
+        );
+
+        let resolution = pending
+            .take_resolution(
+                "thread-1",
+                &Op::ExtensionToolApproval {
+                    id: "wf-1".to_string(),
+                    decision:
+                        codex_app_server_protocol::ExtensionToolApprovalDecision::AcceptForSession,
+                    reason: None,
+                },
+            )
+            .expect("resolution should serialize")
+            .expect("request should be pending");
+
+        assert_eq!(resolution.request_id, AppServerRequestId::Integer(14));
+        assert_eq!(resolution.result, json!({ "decision": "acceptForSession" }));
     }
 
     #[test]

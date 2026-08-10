@@ -207,6 +207,9 @@ fn persisted_event_msg<'a>(
         | EventMsg::AuthRecoveryStarted(_)
         | EventMsg::AuthRecoveryCompleted(_)
         | EventMsg::GuardianWarning(_)
+        | EventMsg::WorkflowStarted(_)
+        | EventMsg::WorkflowProgress(_)
+        | EventMsg::WorkflowCompleted(_)
         | EventMsg::RealtimeConversationStarted(_)
         | EventMsg::RealtimeConversationSdp(_)
         | EventMsg::RealtimeConversationRealtime(_)
@@ -234,6 +237,7 @@ fn persisted_event_msg<'a>(
         | EventMsg::NetworkApprovalResolved { .. }
         | EventMsg::PermissionReplyError { .. }
         | EventMsg::ApplyPatchApprovalRequest(_)
+        | EventMsg::ExtensionToolApprovalRequest(_)
         | EventMsg::StreamError(_)
         | EventMsg::PatchApplyBegin(_)
         | EventMsg::PatchApplyUpdated(_)

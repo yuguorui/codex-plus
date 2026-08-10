@@ -12,6 +12,9 @@ pub(super) fn server_request_thread_id(request: &ServerRequest) -> Option<Thread
         ServerRequest::FileChangeRequestApproval { params, .. } => {
             ThreadId::from_string(&params.thread_id).ok()
         }
+        ServerRequest::ExtensionToolRequestApproval { params, .. } => {
+            ThreadId::from_string(&params.thread_id).ok()
+        }
         ServerRequest::ToolRequestUserInput { params, .. } => {
             ThreadId::from_string(&params.thread_id).ok()
         }
@@ -76,6 +79,11 @@ pub(super) fn server_notification_thread_target(
             Some(notification.thread_id.as_str())
         }
         ServerNotification::ThreadQueueChanged(notification) => {
+            Some(notification.thread_id.as_str())
+        }
+        ServerNotification::WorkflowStarted(notification) => Some(notification.thread_id.as_str()),
+        ServerNotification::WorkflowProgress(notification) => Some(notification.thread_id.as_str()),
+        ServerNotification::WorkflowCompleted(notification) => {
             Some(notification.thread_id.as_str())
         }
         ServerNotification::ThreadSettingsUpdated(notification) => {

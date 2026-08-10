@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "allowForSessionLabel": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "approveLabel": {
+      "type": "string"
+    },
+    "denyLabel": {
+      "type": "string"
+    },
+    "header": {
+      "type": "string"
+    },
+    "itemId": {
+      "type": "string"
+    },
+    "question": {
+      "type": "string"
+    },
+    "threadId": {
+      "type": "string"
+    },
+    "toolName": {
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "approveLabel",
+    "denyLabel",
+    "header",
+    "itemId",
+    "question",
+    "threadId",
+    "toolName",
+    "turnId"
+  ],
+  "title": "ExtensionToolRequestApprovalParams",
+  "type": "object"
+}
