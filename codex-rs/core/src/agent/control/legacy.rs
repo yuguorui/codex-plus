@@ -20,36 +20,42 @@ impl LocalAgentControl {
         thread: &Arc<CodexThread>,
     ) -> CodexResult<String> {
         let agent_id = thread.session.thread_id;
-        thread
-            .session
-            .ensure_rollout_materialized(PersistContext::Standard)
-            .await;
-        if let Some(live_thread) = thread.session.live_thread() {
-            match live_thread.flush().await {
-                Ok(()) => {}
-                // Flush can also report missing metadata while a writer is still live.
-                Err(ThreadStoreError::ThreadNotFound { thread_id })
-                    if thread_id == agent_id
-                        && (matches!(
-                            live_thread.local_rollout_path().await,
-                            Err(ThreadStoreError::ThreadNotFound { .. })
-                        ) || !thread.is_running()) => {}
-                Err(err) => return Err(std::io::Error::other(err).into()),
-            }
-        }
-        let result = if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
+        let result = if thread.session.is_closing() {
+            // Forced teardown owns persistence and has already closed submissions. Retry
+            // flushing or submitting shutdown here races with the terminated session loop.
             Ok(String::new())
         } else {
-            state
-                .send_pinned_op(
-                    thread,
-                    Op::Shutdown {},
-                    /*parent_turn_id*/ None,
-                    /*root_turn_id*/ None,
-                    /*residency_guard*/ None,
-                    /*message_delivery*/ None,
-                )
-                .await
+            thread
+                .session
+                .ensure_rollout_materialized(PersistContext::Standard)
+                .await;
+            if let Some(live_thread) = thread.session.live_thread() {
+                match live_thread.flush().await {
+                    Ok(()) => {}
+                    // Flush can also report missing metadata while a writer is still live.
+                    Err(ThreadStoreError::ThreadNotFound { thread_id })
+                        if thread_id == agent_id
+                            && (matches!(
+                                live_thread.local_rollout_path().await,
+                                Err(ThreadStoreError::ThreadNotFound { .. })
+                            ) || !thread.is_running()) => {}
+                    Err(err) => return Err(std::io::Error::other(err).into()),
+                }
+            }
+            if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
+                Ok(String::new())
+            } else {
+                state
+                    .send_pinned_op(
+                        thread,
+                        Op::Shutdown {},
+                        /*parent_turn_id*/ None,
+                        /*root_turn_id*/ None,
+                        /*residency_guard*/ None,
+                        /*message_delivery*/ None,
+                    )
+                    .await
+            }
         };
         thread.wait_until_terminated().await;
         let _ = state.remove_thread_if_matches(&agent_id, thread).await;
@@ -72,10 +78,22 @@ impl LocalAgentControl {
 
     /// Mark `agent_id` as explicitly closed in persisted spawn-edge state, then shut down the
     /// agent and any live descendants reached from the in-memory tree.
-    pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<AgentInfo> {
+    pub(crate) async fn close_agent(
+        &self,
+        caller_thread_id: ThreadId,
+        agent_id: ThreadId,
+    ) -> CodexResult<AgentInfo> {
+        self.authorize_agent_access(caller_thread_id, agent_id)?;
+        let registration = self
+            .runtime
+            .registry
+            .registration_for_close(agent_id)
+            .ok_or(CodexErr::ThreadNotFound(agent_id))?;
         let state = self.runtime.upgrade()?;
-        let metadata = self.get_agent_metadata(agent_id);
-        let known_agent = metadata.is_some();
+        let metadata = self
+            .get_agent_metadata(agent_id)
+            .unwrap_or_else(|| registration.metadata.clone());
+        let known_agent = true;
         let (snapshot, thread) = match state.get_thread(agent_id).await {
             Ok(thread) => {
                 if thread.session.session_id() != self.session_id() {
@@ -83,7 +101,7 @@ impl LocalAgentControl {
                 }
                 let agent = LiveAgent {
                     thread_id: agent_id,
-                    metadata: metadata.unwrap_or_default(),
+                    metadata,
                     status: thread.agent_status().await,
                 };
                 let config = Box::new(thread.config_snapshot().await);
@@ -115,7 +133,7 @@ impl LocalAgentControl {
                         "failed to persist stale thread-spawn edge status for {agent_id}: {err}"
                     )));
                 }
-                (AgentInfo::Unloaded(metadata.unwrap_or_default()), None)
+                (AgentInfo::Unloaded(metadata), None)
             }
             Err(err) => return Err(err),
         };
@@ -130,7 +148,7 @@ impl LocalAgentControl {
             Ok(())
         };
         self.shutdown_descendants(descendant_ids).await?;
-        match result {
+        let result = match result {
             Err(err)
                 if known_agent
                     && matches!(
@@ -138,10 +156,14 @@ impl LocalAgentControl {
                         CodexErrorDetails::ThreadNotFound(_) | CodexErrorDetails::InternalAgentDied
                     ) =>
             {
-                Ok(snapshot)
+                Ok(())
             }
-            result => result.map(|_| snapshot),
+            result => result.map(|_| ()),
+        };
+        if result.is_ok() {
+            self.runtime.registry.remember_closed_agent(registration);
         }
+        result.map(|()| snapshot)
     }
 
     /// Release an unloaded agent's slot and close any live descendants it owns.

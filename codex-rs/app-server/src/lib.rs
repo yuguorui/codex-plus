@@ -155,6 +155,7 @@ mod turn_cost_worker;
 mod turn_metadata;
 mod user_verification;
 mod user_verification_response;
+mod workflow_events;
 
 pub use crate::code_mode_host::AppServerCodeModeHostArgs;
 pub use crate::code_mode_host::CodeModeHostTransport;
