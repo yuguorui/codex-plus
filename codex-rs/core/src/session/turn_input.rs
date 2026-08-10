@@ -886,7 +886,7 @@ impl Session {
     )]
     pub(crate) async fn reserve_pending_work_turn(&self) -> Option<PendingWorkTurnReservation> {
         let mut active_turn = self.active_turn.lock().await;
-        if active_turn.is_some() || self.turn_starts_closed() {
+        if active_turn.is_some() || self.turn_starts_closed() || self.is_closing() {
             return None;
         }
         let from_recorded_mail = !self.input_queue.has_pending_mailbox_items();
@@ -1052,6 +1052,7 @@ impl Session {
                 () = self.services.local_agent_runtime.shutdown.cancelled() => return reject(NotSubmittedReason::ServerDraining),
             }
         };
+        let active_turn_state = active.as_ref().map(|turn| Arc::clone(&turn.turn_state));
         let Some(active_task) = active.as_mut().and_then(ActiveTurn::task_mut) else {
             if expected_turn_id.is_some() {
                 return reject(NotSubmittedReason::NoActiveTurn);
@@ -1133,6 +1134,11 @@ impl Session {
             .await;
         let user_steer =
             matches!(&input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user());
+        if matches!(&input, TurnInput::UserInput { .. })
+            && let Some(turn_state) = &active_turn_state
+        {
+            turn_state.lock().await.mark_user_input_activity_observed();
+        }
         let queue = &mut active_task.pending_input;
         // Keep the steer and its delivery hold in the same batch, even if
         // verification opens after the message arrives.

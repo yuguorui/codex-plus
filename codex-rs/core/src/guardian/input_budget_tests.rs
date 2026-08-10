@@ -174,8 +174,8 @@ fn capture_review(
     planned_action: Option<&PlannedAction>,
 ) -> CollectedGuardianPrompt {
     let profile = ContextProfile::synchronous();
-    let sections =
-        super::super::prompt::collect_guardian_context(codex_guardian_context::SectionInput {
+    let sections = super::super::prompt::collect_guardian_context(
+        codex_guardian_context::SectionInput {
             target: profile.target,
             history,
             transcript: &profile.transcript,
@@ -190,8 +190,10 @@ fn capture_review(
             trusted_skill_paths: &[],
             images: None,
             node_repl: None,
-        })
-        .expect("capture review evidence");
+        },
+        /*excluded_call_id*/ None,
+    )
+    .expect("capture review evidence");
     CollectedGuardianPrompt {
         sections,
         profile,
@@ -199,6 +201,7 @@ fn capture_review(
         review_context_revision: 0,
         session_id: "test-parent".into(),
         node_repl_evidence_sequence: 0,
+        extension_approval: None,
     }
 }
 
