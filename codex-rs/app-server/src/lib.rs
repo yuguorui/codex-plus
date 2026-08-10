@@ -161,6 +161,7 @@ mod turn_metadata;
 mod turn_metadata_extractors;
 mod user_verification;
 mod user_verification_response;
+mod workflow_events;
 
 pub use crate::code_mode_host::AppServerCodeModeHostArgs;
 pub use crate::code_mode_host::CodeModeHostTransport;
