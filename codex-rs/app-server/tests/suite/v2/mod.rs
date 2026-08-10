@@ -199,6 +199,7 @@ mod workspace_routing;
 
 mod user_verification;
 mod user_verification_mcp;
+mod workflow;
 
 fn local_file(path: &std::path::Path) -> codex_utils_path_uri::EnvironmentPathUri {
     let path =

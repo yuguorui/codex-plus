@@ -22,6 +22,9 @@ pub use codex_extension_items::image_generation::ImageGenerationItem;
 pub use codex_extension_items::sleep::SleepItem;
 pub use codex_extension_items::web_search::WebSearchAction;
 pub use codex_extension_items::web_search::WebSearchItem;
+pub use codex_extension_items::workflow::WorkflowInputAnalysisItem;
+pub use codex_extension_items::workflow::WorkflowResultReadItem;
+pub use codex_extension_items::workflow::WorkflowResultReadStatus;
 use codex_protocol::approvals::ExecApprovalKind as CoreExecApprovalKind;
 use codex_protocol::approvals::GuardianAssessmentAction as CoreGuardianAssessmentAction;
 use codex_protocol::approvals::GuardianAssessmentDecisionSource as CoreGuardianAssessmentDecisionSource;
@@ -560,6 +563,8 @@ pub enum ThreadItemPayload {
         path_uri: Option<EnvironmentPathUri>,
     },
     Sleep(SleepItem),
+    WorkflowInputAnalysis(WorkflowInputAnalysisItem),
+    WorkflowResultRead(WorkflowResultReadItem),
     ImageGeneration(ImageGenerationItem),
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -625,6 +630,8 @@ impl ThreadItemPayload {
             | Self::ContextCompaction { id, .. } => id,
             Self::WebSearch(item) => &item.id,
             Self::Sleep(item) => &item.id,
+            Self::WorkflowInputAnalysis(item) => &item.id,
+            Self::WorkflowResultRead(item) => &item.id,
             Self::ImageGeneration(item) => &item.id,
         }
     }
@@ -1154,6 +1161,8 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 ExtensionItem::ImageGeneration(item) => Self::ImageGeneration(item),
                 ExtensionItem::Sleep(item) => Self::Sleep(item),
                 ExtensionItem::WebSearch(item) => Self::WebSearch(item),
+                ExtensionItem::WorkflowInputAnalysis(item) => Self::WorkflowInputAnalysis(item),
+                ExtensionItem::WorkflowResultRead(item) => Self::WorkflowResultRead(item),
             },
             CoreTurnItem::ImageGeneration(image) => Self::ImageGeneration(ImageGenerationItem {
                 id: image.id,
@@ -1872,6 +1881,48 @@ pub struct FileChangeRequestApprovalParams {
 #[ts(export_to = "v2/")]
 pub struct FileChangeRequestApprovalResponse {
     pub decision: FileChangeApprovalDecision,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ExtensionToolRequestApprovalParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub tool_name: String,
+    pub header: String,
+    pub question: String,
+    pub approve_label: String,
+    pub deny_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub allow_for_session_label: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ExtensionToolApprovalDecision {
+    /// Run the extension tool once.
+    Accept,
+    /// Run the extension tool and remember approval for this scope in the current session.
+    AcceptForSession,
+    /// Decline the extension tool call without aborting the turn.
+    Decline,
+    /// Decline and interrupt the turn.
+    Cancel,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ExtensionToolRequestApprovalResponse {
+    pub decision: ExtensionToolApprovalDecision,
+    /// Optional user-supplied rejection reason when declining.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

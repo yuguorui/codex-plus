@@ -379,6 +379,9 @@ pub(crate) fn tool_runtime_trace_event(event: &EventMsg) -> Option<ToolRuntimeTr
         | EventMsg::ThreadRolledBack(_)
         | EventMsg::ThreadGoalUpdated(_)
         | EventMsg::ThreadQueueChanged(_)
+        | EventMsg::WorkflowStarted(_)
+        | EventMsg::WorkflowProgress(_)
+        | EventMsg::WorkflowCompleted(_)
         | EventMsg::TurnStarted(_)
         | EventMsg::ThreadSettingsApplied(_)
         | EventMsg::TurnComplete(_)
@@ -413,6 +416,7 @@ pub(crate) fn tool_runtime_trace_event(event: &EventMsg) -> Option<ToolRuntimeTr
         | EventMsg::NetworkApprovalResolved { .. }
         | EventMsg::PermissionReplyError { .. }
         | EventMsg::ApplyPatchApprovalRequest(_)
+        | EventMsg::ExtensionToolApprovalRequest(_)
         | EventMsg::GuardianAssessment(_)
         | EventMsg::DeprecationNotice(_)
         | EventMsg::StreamError(_)
@@ -473,6 +477,9 @@ pub(crate) fn wrapped_protocol_event_type(event: &EventMsg) -> Option<&'static s
         | EventMsg::AgentReasoningSectionBreak(_)
         | EventMsg::ThreadGoalUpdated(_)
         | EventMsg::ThreadQueueChanged(_)
+        | EventMsg::WorkflowStarted(_)
+        | EventMsg::WorkflowProgress(_)
+        | EventMsg::WorkflowCompleted(_)
         | EventMsg::McpStartupUpdate(_)
         | EventMsg::McpStartupComplete(_)
         | EventMsg::McpToolCallBegin(_)
@@ -497,6 +504,7 @@ pub(crate) fn wrapped_protocol_event_type(event: &EventMsg) -> Option<&'static s
         | EventMsg::NetworkApprovalResolved { .. }
         | EventMsg::PermissionReplyError { .. }
         | EventMsg::ApplyPatchApprovalRequest(_)
+        | EventMsg::ExtensionToolApprovalRequest(_)
         | EventMsg::GuardianAssessment(_)
         | EventMsg::DeprecationNotice(_)
         | EventMsg::StreamError(_)
