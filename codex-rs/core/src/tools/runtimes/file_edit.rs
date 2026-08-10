@@ -190,8 +190,7 @@ impl ToolRuntime<FileEditRequest, FileEditRuntimeOutput> for FileEditRuntime {
         })
         .await
         {
-            let message =
-                verified_write_error_message(&error, req.tool_name, &req.path_summary);
+            let message = verified_write_error_message(&error, req.tool_name, &req.path_summary);
             let commit_state = error.commit_state();
             let remote = self.uses_executor_managed_process_sandbox(req);
             let local_backend = if attempt.sandbox_requested && !remote {

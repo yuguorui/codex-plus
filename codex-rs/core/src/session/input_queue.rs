@@ -7,6 +7,7 @@ use crate::state::RunningTask;
 use crate::state::TurnState;
 use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -198,6 +199,7 @@ pub(crate) struct InputQueue {
     mailbox_pending_mails: StdMutex<VecDeque<PendingMailboxCommunication>>,
     publication: Semaphore,
     pub(super) pending_work_wake: Notify,
+    identified_response_items: Mutex<HashSet<ResponseItemId>>,
 }
 
 pub(crate) struct PendingMailboxCommunication {
@@ -256,6 +258,7 @@ impl InputQueue {
             mailbox_pending_mails: StdMutex::new(VecDeque::new()),
             publication: Semaphore::new(/*permits*/ 1),
             pending_work_wake: Notify::new(),
+            identified_response_items: Mutex::new(HashSet::new()),
         }
     }
 
@@ -300,6 +303,10 @@ impl InputQueue {
 
     pub(super) fn subscribe_activity(&self) -> watch::Receiver<InputQueueActivity> {
         self.activity_tx.subscribe()
+    }
+
+    pub(crate) async fn reserve_identified_response_item(&self, item_id: ResponseItemId) -> bool {
+        self.identified_response_items.lock().await.insert(item_id)
     }
 
     pub(crate) fn enqueue_mailbox_communication(
@@ -477,10 +484,14 @@ impl InputQueue {
         queue: &mut TurnInputQueue,
         input: impl IntoIterator<Item = impl Into<InputQueueEntry>>,
     ) {
+        let input: Vec<InputQueueEntry> = input.into_iter().map(Into::into).collect();
+        let activity = input.iter().map(|entry| entry.input.wait_activity()).max();
+        let queue_only_mail =
+            !input.is_empty() && input.iter().all(|entry| entry.input.is_queue_only_mail());
         let start = queue.items.len();
-        queue.extend(input);
+        queue.extend_deduplicated(input);
         let added = &queue.items[start..];
-        if added.is_empty() || added.iter().any(|entry| !entry.input.is_queue_only_mail()) {
+        if !queue_only_mail {
             queue.mail_deferred = false;
         }
         if let Some(preempt) = queue.preempt.upgrade()
@@ -490,7 +501,6 @@ impl InputQueue {
         {
             preempt.cancel();
         }
-        let activity = added.iter().map(|entry| entry.input.wait_activity()).max();
         queue.notified_activity = queue.notified_activity.max(activity);
         self.activity_tx
             .send_replace(activity.unwrap_or(InputQueueActivity::Steer));
@@ -533,15 +543,26 @@ impl Session {
         watch::Receiver<InputQueueActivity>,
         Option<InputQueueActivity>,
     ) {
-        let (activity, pending) = {
+        let (activity, pending, turn_state) = {
             let active = self.active_turn.lock().await;
             let activity = self.input_queue.subscribe_activity();
-            let pending = active
+            let turn = active
                 .as_ref()
+                .filter(|turn| turn.task().is_some_and(|task| matches(&task.turn_context)));
+            let pending = turn
                 .and_then(ActiveTurn::task)
-                .filter(|task| matches(&task.turn_context))
                 .and_then(|task| task.pending_input.pending_activity());
-            (activity, pending)
+            let turn_state = turn.map(|turn| Arc::clone(&turn.turn_state));
+            (activity, pending, turn_state)
+        };
+        let pending = if pending.is_some() {
+            pending
+        } else if let Some(turn_state) = turn_state
+            && turn_state.lock().await.user_input_activity_observed()
+        {
+            Some(InputQueueActivity::Steer)
+        } else {
+            None
         };
         (activity, self.input_queue.pending_activity(pending))
     }
@@ -578,12 +599,15 @@ impl Session {
         &self,
         ctx: &TurnContext,
     ) -> CodexResult<Vec<InputQueueEntry>> {
-        let mut active = self.active_turn.lock().await;
-        let task = active
-            .as_mut()
-            .and_then(|turn| turn.task_for_mut(ctx))
-            .ok_or(CodexErr::TurnAborted)?;
-        Ok(self.input_queue.take_eligible(task))
+        let (pending_input, turn_state) = {
+            let mut active = self.active_turn.lock().await;
+            let turn = active.as_mut().ok_or(CodexErr::TurnAborted)?;
+            let turn_state = Arc::clone(&turn.turn_state);
+            let task = turn.task_for_mut(ctx).ok_or(CodexErr::TurnAborted)?;
+            (self.input_queue.take_eligible(task), turn_state)
+        };
+        turn_state.lock().await.clear_user_input_activity_observed();
+        Ok(pending_input)
     }
 
     /// Native and injected mail qualify only while the matching turn still accepts mail.
@@ -682,6 +706,37 @@ impl TurnInputQueue {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    fn extend_deduplicated(&mut self, input: Vec<InputQueueEntry>) {
+        for entry in input {
+            let duplicate = match &entry.input {
+                TurnInput::ResponseItem(candidate) => candidate.item.id().is_some_and(|id| {
+                    self.items.iter().any(|existing| {
+                        matches!(
+                            &existing.input,
+                            TurnInput::ResponseItem(existing)
+                                if existing.item.id() == Some(id)
+                        )
+                    })
+                }),
+                TurnInput::FunctionCallOutput {
+                    item: candidate, ..
+                } => candidate.item.id().is_some_and(|id| {
+                    self.items.iter().any(|existing| {
+                        matches!(
+                            &existing.input,
+                            TurnInput::FunctionCallOutput { item: existing, .. }
+                                if existing.item.id() == Some(id)
+                        )
+                    })
+                }),
+                TurnInput::UserInput { .. } | TurnInput::InterAgentCommunication(_) => false,
+            };
+            if !duplicate {
+                self.items.push(entry);
+            }
+        }
     }
 
     fn pending_activity(&self) -> Option<InputQueueActivity> {
@@ -806,6 +861,28 @@ mod tests {
         }});
         let input = serde_json::from_value::<TurnInput>(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(input).unwrap(), value);
+    }
+
+    #[test]
+    fn pending_response_items_are_deduplicated_by_stable_id() {
+        let item = ResponseItem::Message {
+            encrypted_content: None,
+            status: None,
+            id: Some(codex_protocol::ResponseItemId::with_suffix(
+                "msg",
+                "workflow-completed",
+            )),
+            role: "user".to_string(),
+            content: Vec::new(),
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let mut pending = TurnInputQueue::default();
+
+        pending.extend_deduplicated(vec![TurnInput::ResponseItem(item.clone().into()).into()]);
+        pending.extend_deduplicated(vec![TurnInput::ResponseItem(item.into()).into()]);
+
+        assert_eq!(pending.items.len(), 1);
     }
 
     fn make_mail(
