@@ -1682,18 +1682,6 @@ impl Renderable for ListSelectionView {
             height = height.saturating_add(/*rhs*/ 1);
         }
 
-        // Side content: when the terminal is wide enough the panel sits beside
-        // the list and shares vertical space; otherwise it stacks below.
-        if self.side_layout_width(inner_width).is_some() {
-            // Side-by-side — side content shares list rows vertically so it
-            // doesn't add to total height.
-        } else {
-            let side_h = self.stacked_side_content().desired_height(inner_width);
-            if side_h > 0 {
-                height = height.saturating_add(1 + side_h);
-            }
-        }
-
         let show_selected_description = should_show_selected_description_below(
             &rows,
             &self.state,
@@ -1701,14 +1689,38 @@ impl Renderable for ListSelectionView {
             effective_rows_width,
             column_width,
         );
-        height = height.saturating_add(
-            self.footer_note_lines(width.saturating_sub(/*rhs*/ 2), show_selected_description)
-                .len() as u16,
-        );
-        height = height.saturating_add(
-            self.footer_hint_lines(width.saturating_sub(/*rhs*/ 2))
-                .len() as u16,
-        );
+        let note_width = width.saturating_sub(2);
+        let footer_height = self
+            .footer_note_lines(note_width, show_selected_description)
+            .len() as u16
+            + self
+                .footer_hint_lines(width.saturating_sub(/*rhs*/ 2))
+                .len() as u16;
+
+        // Side content: when the terminal is wide enough the panel sits beside
+        // the list and shares vertical space; otherwise it stacks below.
+        let side_layout = self.side_layout_width(inner_width);
+        if let Some(side_w) = side_layout {
+            // Side-by-side renders the footer below the shared content area, so
+            // include footer_height on the list side too. A taller side panel
+            // must still expand the popup; its render area excludes the panel's
+            // top gap and the footer, so include that chrome when enforcing the
+            // side content's desired height.
+            height = height.saturating_add(footer_height);
+            let side_h = self.side_content.desired_height(side_w);
+            if side_h > 0 {
+                let side_chrome =
+                    u16::from(self.picker_surface == PickerSurface::Panel) + footer_height;
+                height = height.max(side_h.saturating_add(side_chrome));
+            }
+        } else {
+            let side_h = self.stacked_side_content().desired_height(inner_width);
+            if side_h > 0 {
+                height = height.saturating_add(1 + side_h);
+            }
+            height = height.saturating_add(footer_height);
+        }
+
         height
     }
 
@@ -3704,6 +3716,55 @@ mod tests {
         let cell = &buf[(area.x + width - 1, area.y)];
         assert_eq!(cell.symbol(), " ");
         assert_eq!(cell.style().bg, Some(Color::Reset));
+    }
+
+    #[test]
+    fn side_by_side_desired_height_includes_footer_without_clipping_rows() {
+        let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let items = (1..=6)
+            .map(|idx| SelectionItem {
+                name: format!("Item {idx}"),
+                dismiss_on_select: true,
+                ..Default::default()
+            })
+            .collect();
+        let view = new_view(
+            SelectionViewParams {
+                title: Some("Side by side".to_string()),
+                items,
+                footer_note: Some(Line::from("Footer note")),
+                footer_hint: Some(Line::from("enter select · esc cancel")),
+                side_content: Box::new(MarkerRenderable {
+                    marker: "W",
+                    height: 1,
+                }),
+                side_content_width: SideContentWidth::Half,
+                side_content_min_width: 10,
+                ..SelectionViewParams::picker()
+            },
+            tx,
+        );
+
+        let rendered = render_lines_with_width(&view, /*width*/ 120);
+        for idx in 1..=6 {
+            assert!(
+                rendered.contains(&format!("Item {idx}")),
+                "expected Item {idx} to remain unclipped:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered.contains("Footer note"),
+            "expected footer note to render:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("enter select · esc cancel"),
+            "expected footer hint to render:\n{rendered}"
+        );
+        assert!(
+            rendered.contains('W'),
+            "expected side content marker to render:\n{rendered}"
+        );
     }
 }
 
