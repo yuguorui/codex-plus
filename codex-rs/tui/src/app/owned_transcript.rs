@@ -1154,6 +1154,9 @@ impl App {
         {
             welcome = Some(offer.compact(area));
         }
+        // Paint the text pet last so its behind-text overlay yields to every
+        // rendered transcript, tip, composer, status, and gap cell.
+        chat_widget.render_ambient_text_pet(area, bottom_area.bottom(), frame.buffer);
         let first_image = frame.image_placements.len();
         prepared.paint_foreground(frame, chat_widget, view, &bottom, bottom_area);
         let animating =
