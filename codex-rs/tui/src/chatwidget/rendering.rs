@@ -330,7 +330,6 @@ impl ChatWidget {
         }
 
         let rendered_width = self.last_rendered_width.get().unwrap_or(u16::MAX);
-        let active_cell_right_reserve = self.ambient_pet_wrap_reserved_cols();
         let mut flex = FlexRenderable::new();
         for cell in live_mcp_rows.chain(self.transcript.active_cell.as_deref()) {
             let row = TranscriptAreaRenderable {
@@ -342,7 +341,7 @@ impl ChatWidget {
                 } else {
                     1
                 },
-                right: active_cell_right_reserve,
+                right: 0,
                 // Externally backed transcript cells can also change viewport height without an
                 // active-cell revision. Spinner cells remain safe because their indicator width
                 // is stable and their display lines are still rebuilt on every frame.
@@ -373,7 +372,7 @@ impl ChatWidget {
             RenderableItem::Owned(Box::new(ConstrainedWorkflowRenderable {
                 workflow: &self.workflows,
                 top: 1,
-                right: active_cell_right_reserve,
+                right: 0,
                 max_height,
             }))
         } else {
@@ -386,14 +385,26 @@ impl ChatWidget {
                     bidi_layout: self.bidi_layout,
                     child: cell,
                     top: 1,
-                    right: active_cell_right_reserve,
+                    right: 0,
                     persistent_layout: None,
                 })),
             );
         }
         flex.push(/*flex*/ 0, active_workflow_cell_renderable);
         flex.push(/*flex*/ 0, bottom_pane_renderable);
-        RenderableItem::Owned(Box::new(flex))
+        let content = RenderableItem::Owned(Box::new(flex));
+        match self
+            .ambient_pet
+            .as_ref()
+            .filter(|pet| pet.text_height().is_some())
+        {
+            Some(pet) => RenderableItem::Owned(Box::new(TextPetRenderable {
+                child: content,
+                pet,
+                visible: self.bottom_pane.no_modal_or_popup_active(),
+            })),
+            None => content,
+        }
     }
 
     /// Returns the composer, footer, and active modal without the live transcript above it.
@@ -463,7 +474,9 @@ impl ChatWidget {
             {
                 0
             } else {
-                self.ambient_pet_wrap_reserved_cols()
+                self.ambient_pet_composer_reserved_cols(
+                    self.last_rendered_width.get().unwrap_or(u16::MAX),
+                )
             };
             options.hide_questions = !self.can_show_question_editor();
             options.rendered_selection = Some(&self.rendered_selection);
@@ -482,11 +495,19 @@ impl ChatWidget {
             options.warning_count = self.warning_display_state.count;
             options.textarea_right_reserve = right_reserve;
             if let Some(pet) = &self.ambient_pet
-                && pet.image_protocol() == Some(crate::pets::ImageProtocol::Sixel)
                 && self.bottom_pane.no_modal_or_popup_active()
             {
-                options.surface_right_reserve =
-                    right_reserve.saturating_sub(AMBIENT_PET_WRAP_GAP_COLUMNS);
+                if pet.image_protocol() == Some(crate::pets::ImageProtocol::Sixel) {
+                    options.surface_right_reserve = self
+                        .ambient_pet_surface_reserved_cols(
+                            self.last_rendered_width.get().unwrap_or(u16::MAX),
+                        )
+                        .saturating_sub(AMBIENT_PET_WRAP_GAP_COLUMNS);
+                } else if pet.is_ascii_bongo() {
+                    // End the shaded composer surface before the pet gap so the
+                    // composer never overlaps the bottom-right Bongo Cat.
+                    options.surface_right_reserve = right_reserve;
+                }
             }
             options.separate_status_line = options.command_popup_placement
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
@@ -611,6 +632,40 @@ impl ChatWidget {
 
     pub(crate) fn note_screen_height(&self, height: u16) {
         self.last_screen_height.set(Some(height));
+    }
+}
+
+struct TextPetRenderable<'a> {
+    child: RenderableItem<'a>,
+    pet: &'a crate::pets::AmbientPet,
+    visible: bool,
+}
+
+impl Renderable for TextPetRenderable<'_> {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.child.render(area, buf);
+        if self.visible {
+            self.pet.render_text(area, area.bottom(), buf);
+        }
+    }
+
+    fn desired_height(&self, width: u16) -> u16 {
+        let child_height = self.child.desired_height(width);
+        let Some(pet_height) = self.pet.text_height() else {
+            return child_height;
+        };
+        if !self.visible || self.pet.hidden_at_width(width) {
+            return child_height;
+        }
+        child_height.max(pet_height.saturating_add(/*rhs*/ 1))
+    }
+
+    fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
+        self.child.cursor_pos(area)
+    }
+
+    fn cursor_style(&self, area: Rect) -> crossterm::cursor::SetCursorStyle {
+        self.child.cursor_style(area)
     }
 }
 
