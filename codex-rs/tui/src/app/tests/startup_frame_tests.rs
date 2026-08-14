@@ -354,3 +354,85 @@ async fn inline_startup_still_renders_with_pending_history() -> Result<()> {
     assert!(frame_text(&tui).contains("inline startup draft"));
     Ok(())
 }
+
+#[tokio::test]
+async fn owned_startup_renders_ascii_bongo_after_fullscreen_handoff() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    app.chat_widget
+        .set_pet_image_support_for_tests(crate::pets::PetImageSupport::Unsupported(
+            crate::pets::PetImageUnsupportedReason::RequiresVirtualPlacement,
+        ));
+    app.chat_widget
+        .set_tui_pet(Some(crate::pets::BONGO_CAT_PET_ID.to_string()));
+    app.transcript_cells = vec![Arc::new(crate::history_cell::PlainHistoryCell::new(vec![
+        "x".repeat(/*n*/ 2_400).into(),
+    ]))];
+
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let size = Size::new(/*width*/ 80, /*height*/ 24);
+    tui.screen_size_for_event(&TuiEvent::Resize(size))?;
+    let bottom_area = app.render_owned_transcript(&mut tui, size)?;
+    let buffer = last_rendered_buffer(&tui.terminal);
+
+    assert!(
+        frame_text(&tui)
+            .chars()
+            .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch)),
+        "ASCII Bongo Cat must follow the owned-transcript composition path"
+    );
+    assert!(frame_text(&tui).contains(&"x".repeat(/*n*/ 60)));
+    // The full-size 32x10 Bongo Cat must not inflate the bottom pane to 10 rows
+    // or leave orphaned blank rows beneath the footer.
+    assert!(
+        bottom_area.height <= 6,
+        "ASCII Bongo Cat must not inflate the bottom pane, got {}",
+        bottom_area.height
+    );
+    let bottom_row_left: String = (0..(size.width - 32))
+        .map(|x| buffer[(x, size.height - 1)].symbol())
+        .collect();
+    assert!(
+        !bottom_row_left.trim().is_empty(),
+        "footer must remain pinned to the bottom row: {bottom_row_left:?}"
+    );
+    // Every full-width transcript row above the composer must survive untouched,
+    // even where the top rows of the 32x10 Bongo Cat overlap that y-range.
+    let transcript_guard_row = bottom_area.y.saturating_sub(/*rhs*/ 1);
+    for x in (size.width - 32)..size.width {
+        assert_eq!(
+            buffer[(x, transcript_guard_row)].symbol(),
+            "x",
+            "full-width transcript text must never be overwritten by Bongo Cat at col {x}"
+        );
+    }
+
+    // When trailing space on the right is empty, the full original 32x10 Bongo
+    // Cat sprite renders cleanly across the bottom-right corner.
+    app.transcript_cells = vec![Arc::new(crate::history_cell::PlainHistoryCell::new(vec![
+        "short line".into(),
+    ]))];
+    app.render_owned_transcript(&mut tui, size)?;
+    let buffer = last_rendered_buffer(&tui.terminal);
+    let mut pet_bounds: Option<(u16, u16, u16, u16)> = None;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            if matches!(
+                buffer[(x, y)].symbol().chars().next(),
+                Some('\u{2801}'..='\u{28ff}')
+            ) {
+                let bounds = pet_bounds.get_or_insert((x, y, x, y));
+                bounds.0 = bounds.0.min(x);
+                bounds.1 = bounds.1.min(y);
+                bounds.2 = bounds.2.max(x);
+                bounds.3 = bounds.3.max(y);
+            }
+        }
+    }
+    let (left, top, right, bottom) =
+        pet_bounds.expect("unobstructed ASCII Bongo Cat should render visible Braille dots");
+    assert_eq!(top, size.height - 10);
+    assert_eq!(bottom, size.height - 2);
+    assert!(left >= size.width - 32 && right == size.width - 1);
+    Ok(())
+}

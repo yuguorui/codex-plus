@@ -320,8 +320,10 @@ impl super::ChatComposer {
             return 1;
         }
         if let Some(hints) = self.passive_hints(options) {
-            return hints
-                .desired_rows(super::passive_hints::hint_area(Rect::new(0, 0, width, 1)).width);
+            let reserved_width = width.saturating_sub(options.textarea_right_reserve);
+            return hints.desired_rows(
+                super::passive_hints::hint_area(Rect::new(0, 0, reserved_width, 1)).width,
+            );
         }
         options.footer.map_or_else(
             || {
