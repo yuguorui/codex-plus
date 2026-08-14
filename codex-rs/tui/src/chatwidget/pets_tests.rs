@@ -105,6 +105,7 @@ async fn shared_pet_load_uses_cached_builtin_assets() {
         AbsolutePathBuf::from_absolute_path(codex_home.path()).expect("absolute temporary path"),
         chat.frame_requester.clone(),
         /*animations_enabled*/ false,
+        crate::pets::PetImageSupport::Supported(crate::pets::ImageProtocol::Kitty),
         &chat.pet_http_client,
     )
     .await
@@ -161,7 +162,7 @@ async fn reloading_pet_policy_hides_the_pet_and_discards_pending_selection() {
         crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
     chat.install_test_ambient_pet_for_tests(/*animations_enabled*/ false);
     let selected = chat.local_settings.tui.pet.clone();
-    assert!(chat.ambient_pet_wrap_reserved_cols() > 0);
+    assert!(chat.ambient_pet_wrap_reserved_cols(/*width*/ 120) > 0);
     let request_id = chat.show_pet_selection_loading_popup();
 
     let mut config = chat.config.clone();
@@ -169,7 +170,7 @@ async fn reloading_pet_policy_hides_the_pet_and_discards_pending_selection() {
     chat.sync_plugin_mentions_config(&config);
 
     assert_eq!(chat.bottom_pane.active_view_id(), None);
-    assert_eq!(chat.ambient_pet_wrap_reserved_cols(), 0);
+    assert_eq!(chat.ambient_pet_wrap_reserved_cols(/*width*/ 120), 0);
     assert!(chat.ambient_pet.is_none());
     assert_eq!(chat.local_settings.tui.pet, selected);
 
