@@ -654,7 +654,7 @@ impl ChatWidget {
             SlashCommand::Theme => {
                 self.open_theme_picker();
             }
-            SlashCommand::Pets => {
+            SlashCommand::Pet | SlashCommand::Pets => {
                 self.open_pets_picker();
             }
             SlashCommand::Ps => {
@@ -1228,7 +1228,7 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(AppEvent::ResumeSessionByIdOrName(args));
             }
-            SlashCommand::Pets
+            SlashCommand::Pet | SlashCommand::Pets
                 if matches!(
                     args.trim().to_ascii_lowercase().as_str(),
                     "disable" | "disabled" | "hide" | "hidden" | "off" | "none"
@@ -1236,7 +1236,7 @@ impl ChatWidget {
             {
                 self.app_event_tx.send(AppEvent::PetDisabled);
             }
-            SlashCommand::Pets if !trimmed.is_empty() => {
+            SlashCommand::Pet | SlashCommand::Pets if !trimmed.is_empty() => {
                 self.select_pet_by_id(args);
             }
             _ => self.dispatch_command_from_source(cmd, source),
@@ -1476,6 +1476,7 @@ impl ChatWidget {
             | SlashCommand::Config
             | SlashCommand::Theme
             | SlashCommand::Tui
+            | SlashCommand::Pet
             | SlashCommand::Pets => QueueDrain::Stop,
         }
     }
