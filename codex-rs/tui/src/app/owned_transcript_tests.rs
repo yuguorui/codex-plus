@@ -829,7 +829,7 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
 }
 
 #[tokio::test]
-async fn owned_transcript_keeps_text_out_of_the_pet_columns() -> Result<()> {
+async fn owned_transcript_uses_full_width_with_image_pet() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     app.transcript_cells = vec![Arc::new(crate::history_cell::PlainHistoryCell::new(vec![
         "x".repeat(/*n*/ 150).into(),
@@ -845,39 +845,40 @@ async fn owned_transcript_keeps_text_out_of_the_pet_columns() -> Result<()> {
     app.chat_widget
         .install_test_ambient_pet_for_tests(/*animations_enabled*/ false);
     let width = app.chat_widget.history_wrap_width(size.width);
-    assert!(width < size.width);
-    let bottom = app.render_owned_transcript(&mut tui, size)?;
+    assert_eq!(width, size.width);
+    app.render_owned_transcript(&mut tui, size)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
-    assert!(buffer_text(buffer).contains(&"x".repeat(/*n*/ 60)));
-    for y in 0..bottom.y {
-        for x in width..size.width {
-            assert_eq!(buffer[(x, y)].symbol(), " ");
-        }
-    }
     let text = buffer_text(buffer);
+    assert!(
+        text.lines()
+            .any(|line| line.chars().filter(|ch| *ch == 'x').count() >= 75)
+    );
     tui.terminal.virtual_image_base = Some(0x80_0000);
     app.render_owned_transcript(&mut tui, size)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     assert_eq!(buffer_text(buffer), text);
-    let reserved = buffer
-        .content
-        .chunks(usize::from(size.width))
-        .map(|row| {
-            row[usize::from(width)..]
-                .iter()
-                .map(|cell| {
-                    if cell.diff_option == ratatui::buffer::CellDiffOption::Skip {
-                        '█'
-                    } else {
-                        ' '
-                    }
-                })
-                .collect::<String>()
-        })
-        .filter(|row| row.contains('█'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    insta::assert_snapshot!("virtual_pet_columns", reserved);
+    let mut skipped_rows = Vec::new();
+    let mut skipped_columns = Vec::new();
+    for y in 0..size.height {
+        for x in 0..size.width {
+            if buffer[(x, y)].diff_option == ratatui::buffer::CellDiffOption::Skip {
+                if !skipped_rows.contains(&y) {
+                    skipped_rows.push(y);
+                }
+                if !skipped_columns.contains(&x) {
+                    skipped_columns.push(x);
+                }
+            }
+        }
+    }
+    assert!(!skipped_rows.is_empty());
+    assert!(skipped_rows.len() < usize::from(size.height));
+    assert!(skipped_columns.len() < usize::from(size.width));
+    assert!(
+        skipped_columns
+            .iter()
+            .all(|&x| x >= size.width.saturating_sub(/*pet max width*/ 32))
+    );
     // The fork progress frame paints text without a subsequent pet image pass.
     app.chat_widget.fork_in_progress = true;
     app.render_chat_widget_frame(&mut tui, Size::new(/*width*/ 28, size.height))?;
