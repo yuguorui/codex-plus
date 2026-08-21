@@ -3,9 +3,9 @@
 > `codex-app-server-daemon` is experimental and its lifecycle contract may
 > change while the remote-management flow is still being developed.
 
-`codex-app-server-daemon` backs the machine-readable `codex app-server`
+`codex-app-server-daemon` backs the machine-readable `codex++ app-server`
 lifecycle commands used by remote clients such as the desktop and mobile apps.
-It is intended for Codex instances launched over SSH, including fresh developer
+It is intended for Codex++ instances launched over SSH, including fresh developer
 machines that should expose app-server with `remote_control` enabled.
 
 ## Platform support
@@ -30,14 +30,14 @@ initialize the connection, the TUI starts an embedded server instead. Explicit
 ## Commands
 
 ```sh
-codex app-server daemon start
-codex app-server daemon restart
-codex app-server daemon update
-codex app-server daemon enable-remote-control
-codex app-server daemon disable-remote-control
-codex app-server daemon stop
-codex app-server daemon version
-codex app-server daemon bootstrap --remote-control
+codex++ app-server daemon start
+codex++ app-server daemon restart
+codex++ app-server daemon update
+codex++ app-server daemon enable-remote-control
+codex++ app-server daemon disable-remote-control
+codex++ app-server daemon stop
+codex++ app-server daemon version
+codex++ app-server daemon bootstrap --remote-control
 ```
 
 On success, every command writes exactly one JSON object to stdout. Consumers
@@ -58,7 +58,7 @@ default. Edit `CODEX_HOME/app-server-daemon/settings.json` to change this:
 
 Positive minute intervals have no configured cap. `daemon restart` applies the
 enabled state; the next updater wait reads a new interval. The preference does
-not affect an explicit `codex update` command or `daemon update`. Administrators
+not affect an explicit `codex++ update` command or `daemon update`. Administrators
 can prohibit both automatic and explicit daemon updates through managed
 `requirements.toml` (or local MDM policy; cloud-delivered requirements cannot set this flag):
 
@@ -87,16 +87,16 @@ running.
 For a new Linux or macOS machine:
 
 ```sh
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
-$HOME/.codex/packages/standalone/current/codex app-server daemon bootstrap --remote-control
+curl -fsSL https://github.com/yuguorui/codex-plus/releases/latest/download/install-fork.sh | sh
+$HOME/.codex/packages/standalone/current/bin/codex++ app-server daemon bootstrap --remote-control
 ```
 
 On Windows, use a non-elevated PowerShell terminal whose host allows breakaway:
 
 ```powershell
-irm https://chatgpt.com/codex/install.ps1 | iex
+irm https://github.com/yuguorui/codex-plus/releases/latest/download/install-fork.ps1 | iex
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-& "$codexHome\packages\standalone\current\bin\codex.exe" app-server daemon bootstrap --remote-control
+& "$codexHome\packages\standalone\current\bin\codex++.exe" app-server daemon bootstrap --remote-control
 ```
 
 `bootstrap` can use any complete CLI package. If no daemon package is installed,
@@ -112,8 +112,8 @@ channel, and the managed binary supports the updater command.
 
 ## Installation and update cases
 
-New daemons use `CODEX_HOME/packages/app-server-daemon/current/bin/codex`
-(`codex.exe` on Windows). The package contains the executable and its helpers.
+New daemons use `CODEX_HOME/packages/app-server-daemon/current/bin/codex++`
+(`codex++.exe` on Windows). The package contains the executable and its helpers.
 Daemon-only installer updates leave the user's CLI command and shell setup alone.
 
 Previously launched legacy daemons retain `CODEX_HOME/packages/standalone/current`,
@@ -123,11 +123,11 @@ compatible dedicated package before stopping the legacy updater and daemon,
 selecting the new package, and restarting only a previously running daemon.
 The old CLI package files and selection remain unchanged.
 
-| Situation                                                                                       | What starts                                                            | Does this daemon fetch new binaries?                                      | Does a running app-server eventually move to a newer binary on its own?                                                                       |
-| ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Latest-channel installer has run; `start` or `bootstrap` is used with automatic updates enabled | Managed binary and detached updater when supported                     | When supported, the platform's installer runs on the configured cadence.  | When supported, the running server restarts with the new binary before the updater replaces itself.                                           |
-| Installer selected an explicit release; `bootstrap` is used                                     | Managed binary only                                                    | No; the selected release stays pinned.                                    | No; an explicit restart uses the selected binary.                                                                                             |
-| Another tool updates the managed binary                                                         | A fresh start or explicit restart uses it; a running server is reused. | Yes, when a latest-channel updater is running, on the configured cadence. | An updater that was running through the change compares binary contents on its next successful installer pass and refreshes the server first. |
+| Situation | What starts | Does this daemon fetch new binaries? | Does a running app-server eventually move to a newer binary on its own? |
+| --- | --- | --- | --- |
+| Latest-channel installer has run; `start` or `bootstrap` is used with automatic updates enabled | Managed binary and detached updater when supported | When supported, the platform's fork installer (`install-fork.sh` / `install-fork.ps1`) runs on the configured cadence. | When supported, the running server restarts with the new binary before the updater replaces itself. |
+| Installer selected an explicit release; `bootstrap` is used | Managed binary only | No; the selected release stays pinned. | No; an explicit restart uses the selected binary. |
+| Another tool updates the managed binary | A fresh start or explicit restart uses it; a running server is reused. | Yes, when a latest-channel updater is running, on the configured cadence. | An updater that was running through the change compares binary contents on its next successful installer pass and refreshes the server first. |
 
 ### Managed packages
 
@@ -163,7 +163,7 @@ other tool updates the managed binary path:
   once that replacement starts successfully
 - if the updater was absent during a same-version binary replacement, a later
   managed start recovers it but cannot infer the running server's previous
-  executable identity; use `codex app-server daemon restart` to refresh the server
+  executable identity; use `codex++ app-server daemon restart` to refresh the server
 
 ## Lifecycle semantics
 
@@ -176,11 +176,11 @@ JSON-RPC initialize handshake on the Unix control socket.
 for future starts. If a managed app-server is already running, they restart it
 so the new setting takes effect immediately.
 
-Top-level `codex remote-control start` enables and persists remote control for
+Top-level `codex++ remote-control start` enables and persists remote control for
 the managed daemon, overriding a saved disabled value. It starts or bootstraps
-the daemon as needed. Plain `codex remote-control` uses the managed daemon when
-eligible; `codex remote-control --no-daemon` runs a separate foreground server.
-`codex remote-control stop` stops the managed daemon without clearing its saved
+the daemon as needed. Plain `codex++ remote-control` uses the managed daemon when
+eligible; `codex++ remote-control --no-daemon` runs a separate foreground server.
+`codex++ remote-control stop` stops the managed daemon without clearing its saved
 remote-control preference.
 `daemon start` and `daemon restart` use that saved preference. `daemon bootstrap`
 sets it according to `--remote-control` (disabled when omitted).

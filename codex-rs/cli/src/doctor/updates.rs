@@ -33,8 +33,6 @@ use super::network;
 const MAX_VERSION_RESPONSE_BYTES: usize = 1024 * 1024;
 
 const VERSION_FILE_NAME: &str = "version.json";
-const GITHUB_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/openai/codex/releases/latest";
-const HOMEBREW_CASK_API_URL: &str = "https://formulae.brew.sh/api/cask/codex.json";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const DESKTOP_UPDATE_URL: &str = "https://persistent.oaistatic.com/codex-app-prod/appcast-x64.xml";
 #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
@@ -78,7 +76,7 @@ pub(super) async fn updates_check(config: &Config) -> DoctorCheck {
     match fetch_latest_version(&client, &install_context).await {
         Ok(latest_version) => {
             details.push(format!("latest version: {latest_version}"));
-            if is_newer(&latest_version, env!("CARGO_PKG_VERSION")) == Some(true) {
+            if is_newer(&latest_version, codex_cli::CODEX_CLI_DISPLAY_VERSION) == Some(true) {
                 details.push("latest version status: newer version is available".to_string());
             } else {
                 details.push("latest version status: current version is not older".to_string());
@@ -401,17 +399,10 @@ fn update_action_label(context: &InstallContext) -> &'static str {
 
 async fn fetch_latest_version(
     client: &RouteAwareClientPool,
-    context: &InstallContext,
+    _context: &InstallContext,
 ) -> Result<String, String> {
-    match &context.method {
-        InstallMethod::Brew => fetch_homebrew_cask_version(client).await,
-        InstallMethod::Npm
-        | InstallMethod::Bun
-        | InstallMethod::VitePlus
-        | InstallMethod::Pnpm
-        | InstallMethod::Standalone { .. }
-        | InstallMethod::Other => fetch_latest_github_release_version(client).await,
-    }
+    // Codex++ always tracks the fork GitHub release channel regardless of install method.
+    fetch_latest_github_release_version(client).await
 }
 
 async fn fetch_latest_github_release_version(
@@ -422,22 +413,12 @@ async fn fetch_latest_github_release_version(
         tag_name: String,
     }
 
-    let info = http_get_json::<ReleaseInfo>(client, GITHUB_LATEST_RELEASE_URL).await?;
+    let release_url = crate::update::latest_release_url();
+    let info = http_get_json::<ReleaseInfo>(client, &release_url).await?;
     info.tag_name
         .strip_prefix("rust-v")
         .map(str::to_string)
         .ok_or_else(|| format!("failed to parse latest tag {}", info.tag_name))
-}
-
-async fn fetch_homebrew_cask_version(client: &RouteAwareClientPool) -> Result<String, String> {
-    #[derive(Deserialize)]
-    struct HomebrewCaskInfo {
-        version: String,
-    }
-
-    http_get_json::<HomebrewCaskInfo>(client, HOMEBREW_CASK_API_URL)
-        .await
-        .map(|info| info.version)
 }
 
 async fn http_get_json<T>(client: &RouteAwareClientPool, url: &str) -> Result<T, String>
@@ -449,7 +430,7 @@ where
             .request(Method::GET, url)
             .header(
                 http::header::USER_AGENT,
-                concat!("codex-doctor/", env!("CARGO_PKG_VERSION")),
+                format!("codex-doctor/{}", codex_cli::CODEX_CLI_DISPLAY_VERSION),
             )
             .send()
             .await
@@ -470,19 +451,40 @@ where
     .map_err(|_| "version request timed out".to_string())?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedVersion {
+    Semver((u64, u64, u64)),
+    ForkRelease(u64),
+}
+
 fn is_newer(latest: &str, current: &str) -> Option<bool> {
     match (parse_version(latest), parse_version(current)) {
-        (Some(latest), Some(current)) => Some(latest > current),
-        (Some(_), None) | (None, Some(_)) | (None, None) => None,
+        (Some(ParsedVersion::Semver(latest)), Some(ParsedVersion::Semver(current))) => {
+            Some(latest > current)
+        }
+        (Some(ParsedVersion::ForkRelease(latest)), Some(ParsedVersion::ForkRelease(current))) => {
+            Some(latest > current)
+        }
+        _ => None,
     }
 }
 
-fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = value.trim().split('.');
+fn parse_version(value: &str) -> Option<ParsedVersion> {
+    let value = value.trim();
+    if value.len() == 12
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(timestamp) = value.parse::<u64>()
+    {
+        return Some(ParsedVersion::ForkRelease(timestamp));
+    }
+    let mut parts = value.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next()?.parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedVersion::Semver((major, minor, patch)))
 }
 
 #[derive(Deserialize)]
@@ -682,6 +684,15 @@ mod tests {
         assert_eq!(is_newer("1.2.4", "1.2.3"), Some(true));
         assert_eq!(is_newer("1.2.3", "1.2.4"), Some(false));
         assert_eq!(is_newer("1.2.3-beta.1", "1.2.2"), None);
+    }
+
+    #[test]
+    fn is_newer_compares_fork_release_timestamps() {
+        assert_eq!(is_newer("202608231531", "202608231530"), Some(true));
+        assert_eq!(is_newer("202608231530", "202608231531"), Some(false));
+        assert_eq!(is_newer("202608231530", "202608231530"), Some(false));
+        assert_eq!(is_newer(" 202608231531 ", "202608231530"), Some(true));
+        assert_eq!(is_newer("202608231530", "0.0.0"), None);
     }
 
     #[test]

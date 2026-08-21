@@ -13,19 +13,19 @@ use std::os::unix::fs::PermissionsExt;
 async fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
     const CHILD: &str = "CODEX_TEST_PACKAGE_UPDATE_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        return update_cli_and_daemon(
-            UpdateAction::PnpmGlobalLatest,
+        return update_cli_and_daemon_with(
+            UpdateAction::StandaloneUnix,
             &CliConfigOverrides::default(),
+            |action| async move {
+                assert_eq!(action, UpdateAction::StandaloneUnix);
+                println!("\nUpdate check completed successfully.");
+                Ok(())
+            },
         )
         .await;
     }
 
     let project = tempfile::tempdir()?;
-    let bin = tempfile::tempdir()?;
-    codex_utils_cargo_bin::write_executable(
-        &bin.path().join("pnpm"),
-        "#!/bin/sh\npwd -P > \"$0.cwd\"\n",
-    )?;
     let mut command = assert_cmd::Command::new(std::env::current_exe()?);
     command
         .args([
@@ -36,20 +36,16 @@ async fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
         .env_clear()
         .env("CODEX_HOME", project.path().join("missing"))
         .env("TMPDIR", project.path())
-        .env("PATH", bin.path())
         .env(CHILD, "1")
         .arg("--nocapture");
     command.assert().success();
     command.env("CODEX_HOME", project.path()).assert().success();
 
-    let cwd = std::fs::read_to_string(bin.path().join("pnpm.cwd"))?;
-    assert!(!std::path::Path::new(cwd.trim_end()).starts_with(project.path().canonicalize()?));
-
     let root = project.path().join("packages/app-server-daemon");
     let release = "1.0.0-aarch64-apple-darwin";
     let selected = root.join("releases").join(release);
     std::fs::create_dir_all(selected.join("bin"))?;
-    std::fs::write(selected.join("bin/codex"), "")?;
+    std::fs::write(selected.join("bin/codex++"), "")?;
     std::os::unix::fs::symlink(selected, root.join("current"))?;
     command.assert().success().stderr(contains("pinned"));
 
@@ -86,7 +82,7 @@ async fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
             .env(key, value)
             .assert()
             .success()
-            .stdout(contains("Update ran successfully"))
+            .stdout(contains("Update check completed successfully."))
             .stderr(contains(reason));
         command.env_remove(key);
     }
@@ -104,8 +100,21 @@ async fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn daemon_handoff_uses_selected_executable_and_propagates_failure() -> anyhow::Result<()> {
+#[tokio::test]
+async fn non_standalone_update_actions_fail_with_fork_guidance() {
+    let error = run_update_action(UpdateAction::PnpmGlobalLatest, /*cli_executable*/ None)
+        .await
+        .expect_err("package-manager update action should be rejected on Codex++");
+    assert!(
+        error
+            .to_string()
+            .contains("Codex++ is not distributed via package managers"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn daemon_handoff_uses_selected_executable_and_propagates_failure() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let executable = dir.path().join("launching CLI");
     let receipt = dir.path().join("launching CLI.args");
@@ -124,7 +133,7 @@ fn daemon_handoff_uses_selected_executable_and_propagates_failure() -> anyhow::R
             "app-server\ndaemon\nupdate\n--from-cli\n--yes\n",
         ),
     ] {
-        run_update_action(UpdateAction::Daemon(source), Some(&executable))?;
+        run_update_action(UpdateAction::Daemon(source), Some(&executable)).await?;
         assert_eq!(std::fs::read_to_string(&receipt)?, expected);
     }
     codex_utils_cargo_bin::write_executable(&executable, "#!/bin/sh\nexit 7\n")?;
@@ -132,6 +141,7 @@ fn daemon_handoff_uses_selected_executable_and_propagates_failure() -> anyhow::R
         UpdateAction::Daemon(DaemonUpdateSource::ThisCli),
         Some(&executable),
     )
+    .await
     .unwrap_err();
     assert!(error.to_string().contains("Daemon update failed"));
     Ok(())
