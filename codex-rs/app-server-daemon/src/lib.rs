@@ -346,7 +346,7 @@ fn ensure_supported_platform() -> Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn ensure_supported_platform() -> Result<()> {
     Err(anyhow!(
-        "codex app-server daemon lifecycle is only supported on Unix and Windows platforms"
+        "codex++ app-server daemon lifecycle is only supported on Unix and Windows platforms"
     ))
 }
 
@@ -541,7 +541,7 @@ impl Daemon {
             && self.running_backend(&settings).await?.is_none()
         {
             return Err(anyhow!(
-                "app server is running but is not managed by codex app-server daemon"
+                "app server is running but is not managed by codex++ app-server daemon"
             ));
         }
         prepare_install::prepare(self, &settings).await?;
@@ -670,7 +670,7 @@ impl Daemon {
             }
         } else if client::probe(&self.socket_path).await.is_ok() {
             return Err(anyhow!(
-                "app server is running but is not managed by codex app-server daemon"
+                "app server is running but is not managed by codex++ app-server daemon"
             ));
         } else {
             diagnostics::event("daemon_not_running", ());
@@ -721,7 +721,7 @@ impl Daemon {
 
         if client::probe(&self.socket_path).await.is_ok() {
             return Err(anyhow!(
-                "app server is running but is not managed by codex app-server daemon"
+                "app server is running but is not managed by codex++ app-server daemon"
             ));
         }
 
@@ -844,7 +844,7 @@ impl Daemon {
 
         if backend.is_none() && client::probe(&self.socket_path).await.is_ok() {
             return Err(anyhow!(
-                "app server is running but is not managed by codex app-server daemon"
+                "app server is running but is not managed by codex++ app-server daemon"
             ));
         }
 
@@ -914,7 +914,7 @@ impl Daemon {
             && self.running_backend(&settings).await?.is_none()
         {
             return Err(anyhow!(
-                "app server is running but is not managed by codex app-server daemon"
+                "app server is running but is not managed by codex++ app-server daemon"
             ));
         }
         prepare_install::prepare(self, &settings).await?;
@@ -1133,8 +1133,15 @@ impl Daemon {
         }
 
         let managed_codex_path = self.managed_codex_bin.display();
+        let install_command = "curl -fsSL https://github.com/yuguorui/codex/releases/latest/download/install-fork.sh | sh";
         Err(anyhow!(
-            "daemon executable not found at {managed_codex_path}; run `codex app-server daemon update --from-cli` from a complete CLI package to repair and pin the daemon"
+            "managed standalone Codex++ install not found at {managed_codex_path}\n\n\
+             This command requires the standalone install managed by the Codex++ installer, because \
+             the daemon starts and updates app-server from that fixed path.\n\n\
+             Repair the existing installation, or run `codex++ app-server daemon start` to install a \
+             missing daemon.\n\n\
+             Install it with:\n  {install_command}\n\n\
+             Then rerun the command you just tried."
         ))
     }
 
