@@ -163,8 +163,7 @@ async fn prepare_from_package(
         "CODEX_HOME must be outside the source CLI package"
     );
     let manifest_bytes = std::fs::read(source.join("codex-package.json"))?;
-    let manifest: CodexPackageManifest = serde_json::from_slice(&manifest_bytes)?;
-    let version = manifest.version.to_string();
+    let _manifest: CodexPackageManifest = serde_json::from_slice(&manifest_bytes)?;
     let target = platform_target()?;
     let mut metadata: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
     let entrypoint = if cfg!(windows) {
@@ -173,6 +172,16 @@ async fn prepare_from_package(
         "bin/codex++"
     };
     let source_entrypoint = metadata["entrypoint"].as_str().unwrap_or_default();
+    let source_exec_server = metadata
+        .get("execServer")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("local Codex package has an invalid execServer path"))
+        })
+        .transpose()?;
     let winget = cfg!(windows)
         && metadata["layoutVersion"] == 1
         && source_entrypoint == format!("codex-{target}.exe");
@@ -180,7 +189,11 @@ async fn prepare_from_package(
         metadata["target"] == target && (source_entrypoint == entrypoint || winget),
         "the CLI package does not match this platform or executable"
     );
-    validate_package(source, source_entrypoint)?;
+    validate_package(source, source_entrypoint, source_exec_server.as_deref())?;
+    // Fork packages keep a placeholder manifest version while the executable
+    // carries the date-based release identity. Use the executable as the source
+    // of truth so latest-channel packages stay eligible for updates.
+    let version = managed_install::managed_codex_version(&source.join(source_entrypoint)).await?;
     // A local build may replace the executable while confirmation is pending.
     let running_identity = managed_install::executable_identity(running_exe).await?;
     if mode == InstallMode::Replace {
@@ -237,7 +250,7 @@ async fn prepare_from_package(
         "daemon running state changed while awaiting confirmation; retry the command"
     );
     let backend = current_backend;
-    let stable = stable_version(&version).is_some();
+    let stable = managed_install::is_stable_release_version(&version);
     let releases = root.join("releases");
     std::fs::create_dir_all(&releases)?;
     let stage = tempfile::Builder::new()
@@ -300,7 +313,7 @@ async fn prepare_from_package(
     } else {
         digest
     };
-    validate_package(stage.path(), entrypoint)?;
+    validate_package(stage.path(), entrypoint, source_exec_server.as_deref())?;
     let binary_version =
         managed_install::managed_codex_version(&stage.path().join(entrypoint)).await?;
     anyhow::ensure!(
@@ -560,15 +573,7 @@ fn package_tree(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn stable_version(value: &str) -> Option<semver::Version> {
-    let version = semver::Version::parse(value).ok()?;
-    (version.pre.is_empty()
-        && version.build.is_empty()
-        && (version.major, version.minor, version.patch) != (0, 0, 0))
-        .then_some(version)
-}
-
-fn validate_package(root: &Path, entrypoint: &str) -> Result<()> {
+fn validate_package(root: &Path, entrypoint: &str, exec_server: Option<&str>) -> Result<()> {
     let code_mode_host = Path::new(entrypoint).with_file_name(if cfg!(windows) {
         "codex-code-mode-host.exe"
     } else {
@@ -585,6 +590,15 @@ fn validate_package(root: &Path, entrypoint: &str) -> Result<()> {
             "codex-path/rg"
         },
     ];
+    if let Some(exec_server) = exec_server {
+        anyhow::ensure!(
+            Path::new(exec_server)
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+            "local Codex package has an invalid execServer path: {exec_server}"
+        );
+        names.push(exec_server);
+    }
     if cfg!(windows) {
         names.extend([
             "codex-resources/codex-command-runner.exe",
