@@ -1793,12 +1793,20 @@ impl BottomPane {
         };
 
         let replaces_active_view = index + 1 == self.view_stack.len();
+        let search_query = if params.is_searchable {
+            self.view_stack[index].search_query().map(str::to_string)
+        } else {
+            None
+        };
         self.apply_standard_popup_hint(&mut params);
         let mut view = list_selection_view::ListSelectionView::new(
             params,
             self.app_event_tx.clone(),
             self.keymap.list.clone(),
         );
+        if let Some(search_query) = search_query {
+            view.set_search_query(search_query);
+        }
         view.dismiss_after_child_accept = self.view_stack[index].dismiss_after_child_accept();
         self.view_stack[index] = Box::new(view);
         if replaces_active_view {
@@ -4916,5 +4924,73 @@ mod tests {
         let area = Rect::new(0, 0, 40, pane.desired_height(/*width*/ 40).max(2));
         assert!(pane.cursor_pos(area).is_some());
         assert_eq!(lower_view_handle_calls.get(), 0);
+    }
+
+    #[test]
+    fn replace_selection_view_if_present_preserves_search_query() {
+        #[derive(Default)]
+        struct OverlayView;
+
+        impl Renderable for OverlayView {
+            fn render(&self, _area: Rect, _buf: &mut Buffer) {}
+
+            fn desired_height(&self, _width: u16) -> u16 {
+                1
+            }
+        }
+
+        impl BottomPaneView for OverlayView {}
+
+        const PICKER_VIEW_ID: &str = "test-searchable-picker";
+        let make_params = |names: &[&str]| SelectionViewParams {
+            view_id: Some(PICKER_VIEW_ID),
+            is_searchable: true,
+            items: names
+                .iter()
+                .map(|name| SelectionItem {
+                    name: (*name).to_string(),
+                    search_value: Some((*name).to_string()),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..SelectionViewParams::picker()
+        };
+
+        let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut pane = BottomPane::new(BottomPaneParams {
+            app_event_tx: tx,
+            frame_requester: FrameRequester::test_dummy(),
+            has_input_focus: true,
+            enhanced_keys_supported: false,
+            placeholder_text: "Ask Codex to do anything".to_string(),
+            disable_paste_burst: false,
+            animations_enabled: true,
+            effects: Default::default(),
+            skills: Some(Vec::new()),
+        });
+
+        pane.show_selection_view(make_params(&["alpha", "beta", "alphabet"]));
+        for ch in ['a', 'l', 'p'] {
+            pane.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(pane.view_stack[0].search_query(), Some("alp"));
+
+        // Active replacement preserves the typed search query.
+        assert!(pane.replace_selection_view_if_present(
+            PICKER_VIEW_ID,
+            make_params(&["alpha", "beta", "alpine", "gamma"]),
+        ));
+        assert_eq!(pane.view_stack[0].search_query(), Some("alp"));
+
+        // Background replacement while another view is stacked above also preserves it.
+        pane.push_view(Box::new(OverlayView));
+        assert!(pane.replace_selection_view_if_present(
+            PICKER_VIEW_ID,
+            make_params(&["alpha", "beta", "alpine", "delta"]),
+        ));
+        assert_eq!(pane.view_stack.len(), 2);
+        assert_eq!(pane.view_stack[0].search_query(), Some("alp"));
     }
 }
