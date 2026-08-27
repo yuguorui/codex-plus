@@ -109,8 +109,17 @@ jobs:
             target: aarch64-apple-darwin
             binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             cargo-build-jobs: "4"
-
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy codex-command-runner codex-windows-sandbox-setup"
+            cargo-build-jobs: "4"
     steps:
+      - name: Enable Git long paths (Windows)
+        if: ${{ contains(matrix.target, 'pc-windows-msvc') }}
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: git config --global core.longpaths true
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
@@ -140,6 +149,16 @@ jobs:
         with:
           toolchain: ${{ needs.metadata.outputs.rust_channel }}
           targets: ${{ matrix.target }}
+
+      - name: Install DotSlash for package compression
+        if: ${{ contains(matrix.target, 'pc-windows-msvc') }}
+        uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
+
+      - name: Configure MSVC linker
+        if: ${{ contains(matrix.target, 'pc-windows-msvc') }}
+        uses: ./.github/actions/setup-msvc-env
+        with:
+          target: ${{ matrix.target }}
 
       - name: Use hermetic Cargo home for musl
         if: ${{ contains(matrix.target, 'musl') }}
@@ -250,6 +269,9 @@ jobs:
           if [[ ! -f "$v8_lib" ]]; then
             rm -rf "target/${{ matrix.target }}/release/.fingerprint"/v8-*
           fi
+          if [[ "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
+            export LIBSQLITE3_FLAGS=SQLITE_DISABLE_INTRINSIC
+          fi
           build_args=()
           for binary in ${{ matrix.binaries }}; do
             build_args+=(--bin "$binary")
@@ -264,20 +286,45 @@ jobs:
           dest="dist/${target}"
           mkdir -p "$dest"
 
-          for binary in ${{ matrix.binaries }}; do
-            cp "target/${target}/release/${binary}" "$dest/${binary}-${target}"
-          done
+          exe_suffix=""
+          if [[ "$target" == *pc-windows-msvc ]]; then
+            exe_suffix=".exe"
+          fi
 
-          bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
-            --target "$target" \
-            --bundle primary \
-            --entrypoint-dir "target/${target}/release" \
-            --entrypoint-stem "codex++" \
-            --responses-api-proxy-bin "target/${target}/release/codex-responses-api-proxy${exe_suffix}" \
-            --archive-dir "$dest"
+          if command -v python3 >/dev/null 2>&1; then
+            python_bin="python3"
+          else
+            python_bin="python"
+          fi
 
-          rm -f "$dest"/*.tar.zst "$dest"/*.zst
-          find "$dest" -type f ! -name 'codex-package-*.tar.gz' -delete
+          release_dir="target/${target}/release"
+          package_dir="${RUNNER_TEMP:-/tmp}/codex-package-${target}"
+          rm -rf "$package_dir"
+
+          python_args=(
+            "${GITHUB_WORKSPACE}/scripts/build_codex_package.py"
+            --target "$target"
+            --variant codex
+            --entrypoint-bin "${release_dir}/codex${exe_suffix}"
+            --entrypoint-stem "codex++"
+            --code-mode-host-bin "${release_dir}/codex-code-mode-host${exe_suffix}"
+            --exec-server-bin "${release_dir}/codex-exec-server${exe_suffix}"
+            --responses-api-proxy-bin "${release_dir}/codex-responses-api-proxy${exe_suffix}"
+            --cargo-profile release
+            --package-dir "$package_dir"
+            --archive-output "${dest}/codex-package-${target}.tar.gz"
+            --force
+          )
+          if [[ "$target" == *linux* ]]; then
+            python_args+=(--bwrap-bin "${release_dir}/bwrap")
+          elif [[ "$target" == *pc-windows-msvc ]]; then
+            python_args+=(
+              --codex-command-runner-bin "${release_dir}/codex-command-runner.exe"
+              --codex-windows-sandbox-setup-bin "${release_dir}/codex-windows-sandbox-setup.exe"
+            )
+          fi
+
+          "$python_bin" "${python_args[@]}"
 
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
@@ -326,6 +373,497 @@ jobs:
           sed "s#__RELEASE_REPOSITORY__#${RELEASE_REPOSITORY}#g" \
             scripts/install/install-fork.sh > dist/install-fork.sh
           chmod +x dist/install-fork.sh
+
+      - name: Add Windows fork install script
+        shell: bash
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > dist/install-fork.ps1 <<'INSTALL_PS1'
+          <#
+          .SYNOPSIS
+          Install the Codex++ standalone release on Windows.
+
+          .DESCRIPTION
+          Downloads the x86_64-pc-windows-msvc package archive for the requested
+          release, verifies its SHA-256 checksum, validates the staged package,
+          extracts it under %CODEX_HOME%\packages\standalone (or
+          %CODEX_HOME%\packages\app-server-daemon when CODEX_INSTALL_DAEMON_ONLY=1),
+          and links the visible bin directory to current\bin so Codex++ preserves
+          its standalone package layout on Windows.
+
+          .PARAMETER Version
+          Release to install: "latest" (default), "rust-vyyyymmddhhmm",
+          "vyyyymmddhhmm", or "yyyymmddhhmm".
+
+          Environment variables:
+            CODEX_RELEASE                  version override when -Version is omitted
+            CODEX_RELEASE_REPOSITORY       owner/repo to download from (default __RELEASE_REPOSITORY__)
+            CODEX_INSTALL_DIR              visible bin directory (default %LOCALAPPDATA%\Programs\CodexPlus\bin)
+            CODEX_BIN_NAME                 installed command name (default codex++)
+            CODEX_HOME                     Codex home directory (default %USERPROFILE%\.codex)
+            CODEX_INSTALL_DAEMON_ONLY      set to 1 for daemon-owned package installs
+            CODEX_INSTALL_DEFER_SELECTION  set to 1 with DAEMON_ONLY to stage .migration-current
+            CODEX_INSTALL_IF_LATEST        set to 1 for guarded scheduled daemon updates
+            CODEX_INSTALL_IF_CURRENT       set to 1 for guarded explicit daemon updates
+            CODEX_UPDATE_FROM_RELEASE      expected current release name for guarded updates
+          #>
+          [CmdletBinding()]
+          param(
+              [string] $Version = $env:CODEX_RELEASE
+          )
+
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          if ([string]::IsNullOrWhiteSpace($Version)) {
+              $Version = "latest"
+          }
+
+          # The x86_64 package also runs on ARM64 Windows through x64 emulation.
+          if (-not [System.Environment]::Is64BitOperatingSystem) {
+              throw "This fork release requires 64-bit Windows."
+          }
+
+          $repo = if ([string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_REPOSITORY)) {
+              "__RELEASE_REPOSITORY__"
+          } else {
+              $env:CODEX_RELEASE_REPOSITORY
+          }
+          $binName = if ([string]::IsNullOrWhiteSpace($env:CODEX_BIN_NAME)) {
+              "codex++"
+          } else {
+              $env:CODEX_BIN_NAME
+          }
+          $codexHome = if ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
+              Join-Path $HOME ".codex"
+          } else {
+              $env:CODEX_HOME
+          }
+          $codexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($codexHome)
+          $daemonOnly = $env:CODEX_INSTALL_DAEMON_ONLY -eq "1"
+          $deferSelection = $env:CODEX_INSTALL_DEFER_SELECTION -eq "1"
+          $defaultVisibleBinDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+              Join-Path $env:LOCALAPPDATA "Programs\CodexPlus\bin"
+          } else {
+              Join-Path $HOME ".local\codex-plus\bin"
+          }
+          $binDir = if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_DIR)) {
+              $defaultVisibleBinDir
+          } else {
+              $env:CODEX_INSTALL_DIR
+          }
+          $binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binDir)
+
+          $packageBinName = "codex++"
+          $target = "x86_64-pc-windows-msvc"
+          $packageRoot = Join-Path $codexHome $(if ($daemonOnly) { "packages\app-server-daemon" } else { "packages\standalone" })
+          $releasesDir = Join-Path $packageRoot "releases"
+          $currentLink = Join-Path $packageRoot "current"
+          if ($deferSelection) {
+              if (-not $daemonOnly) {
+                  throw "Deferred selection requires a daemon-only installation."
+              }
+              $currentLink = Join-Path $packageRoot ".migration-current"
+          }
+          $autoUpdateVersion = Join-Path $packageRoot "auto-update-version"
+          $lockPath = Join-Path $packageRoot "install.lock"
+
+          function Normalize-Version {
+              param([string] $Value)
+              if ([string]::IsNullOrWhiteSpace($Value) -or $Value -eq "latest") { return "latest" }
+              if ($Value.StartsWith("rust-v")) { return $Value.Substring("rust-v".Length) }
+              if ($Value.StartsWith("v")) { return $Value.Substring(1) }
+              return $Value
+          }
+
+          function Resolve-Version {
+              param([string] $Value)
+              $normalized = Normalize-Version -Value $Value
+              if ($normalized -ne "latest") { return $normalized }
+              if (-not [string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_VERSION_OVERRIDE)) {
+                  return $env:CODEX_RELEASE_VERSION_OVERRIDE
+              }
+
+              $apiUrl = if ([string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_API_URL)) {
+                  "https://api.github.com/repos/$repo/releases/latest"
+              } else {
+                  $env:CODEX_RELEASE_API_URL
+              }
+              $release = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "codex-fork-installer" }
+              if ($release.tag_name -match "^rust-v([0-9]+)$") {
+                  return $Matches[1]
+              }
+              throw "Failed to resolve latest release for $repo."
+          }
+
+          function Get-FileSha256Hex {
+              param([string] $Path)
+              $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+              $sha256 = [System.Security.Cryptography.SHA256]::Create()
+              try {
+                  $stream = [System.IO.File]::OpenRead($providerPath)
+                  try {
+                      return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
+                  } finally {
+                      $stream.Dispose()
+                  }
+              } finally {
+                  $sha256.Dispose()
+              }
+          }
+
+          function Get-InstalledVersion {
+              param([string] $BinaryPath)
+              if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) { return $null }
+              try {
+                  $output = & $BinaryPath --version 2>$null | Select-Object -Last 1
+              } catch {
+                  return $null
+              }
+              if ($LASTEXITCODE -ne 0) { return $null }
+              if ($output -match " ([0-9][0-9A-Za-z.+-]*)$") {
+                  return $Matches[1]
+              }
+              return $null
+          }
+
+          function Test-ReleaseIsComplete {
+              param([string] $ReleaseDir)
+              if (-not (Test-Path -LiteralPath $ReleaseDir -PathType Container)) { return $false }
+              $manifestPath = Join-Path $ReleaseDir "codex-package.json"
+              if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $false }
+              $required = @(
+                  $manifestPath,
+                  (Join-Path $ReleaseDir "bin\$packageBinName.exe"),
+                  (Join-Path $ReleaseDir "bin\codex-code-mode-host.exe"),
+                  (Join-Path $ReleaseDir "codex-path\rg.exe"),
+                  (Join-Path $ReleaseDir "codex-resources\codex-command-runner.exe"),
+                  (Join-Path $ReleaseDir "codex-resources\codex-windows-sandbox-setup.exe")
+              )
+              try {
+                  $manifestText = [System.IO.File]::ReadAllText($manifestPath)
+                  if ([regex]::IsMatch($manifestText, '"execServer"\s*:')) {
+                      $required += (Join-Path $ReleaseDir "bin\codex-exec-server.exe")
+                  }
+              } catch {
+                  return $false
+              }
+              foreach ($path in $required) {
+                  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+              }
+              return $true
+          }
+
+          function Invoke-WithInstallLock {
+              param(
+                  [string] $LockFile,
+                  [scriptblock] $Script
+              )
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LockFile) | Out-Null
+              $lock = $null
+              while ($null -eq $lock) {
+                  try {
+                      $lock = [System.IO.File]::Open(
+                          $LockFile,
+                          [System.IO.FileMode]::OpenOrCreate,
+                          [System.IO.FileAccess]::ReadWrite,
+                          [System.IO.FileShare]::None
+                      )
+                  } catch [System.IO.IOException] {
+                      Start-Sleep -Milliseconds 250
+                  }
+              }
+              try {
+                  & $Script
+              } finally {
+                  $lock.Dispose()
+              }
+          }
+
+          function Resolve-DirectoryTarget {
+              param([string] $Path)
+              $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+              if ($null -eq $item) { return $null }
+              $resolved = $item.FullName
+              if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
+                  $targetPath = if ($item.Target -is [array]) { $item.Target[0] } else { [string]$item.Target }
+                  if (-not [string]::IsNullOrWhiteSpace($targetPath)) {
+                      $resolved = $targetPath
+                  }
+              }
+              if ($resolved.StartsWith("\??\")) { $resolved = $resolved.Substring(4) }
+              if ($resolved.StartsWith("\\?\")) { $resolved = $resolved.Substring(4) }
+              return [System.IO.Path]::GetFullPath($resolved).TrimEnd("\")
+          }
+
+          function Replace-Junction {
+              param(
+                  [string] $LinkPath,
+                  [string] $TargetPath
+              )
+              $parent = Split-Path -Parent $LinkPath
+              if (-not [string]::IsNullOrWhiteSpace($parent)) {
+                  New-Item -ItemType Directory -Force -Path $parent | Out-Null
+              }
+              $existing = Get-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
+              if ($null -ne $existing) {
+                  if (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $existing.PSIsContainer) {
+                      [System.IO.Directory]::Delete($LinkPath)
+                  } elseif ($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                      throw "Refusing to replace non-directory reparse point at $LinkPath with a junction."
+                  } elseif ($existing.PSIsContainer) {
+                      if ((Get-ChildItem -LiteralPath $LinkPath -Force | Select-Object -First 1) -ne $null) {
+                          throw "Refusing to replace non-empty directory at $LinkPath with a junction."
+                      }
+                      [System.IO.Directory]::Delete($LinkPath)
+                  } else {
+                      throw "Refusing to replace file at $LinkPath with a junction."
+                  }
+              }
+              New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+          }
+
+          function Remove-StaleExecutableSafely {
+              param([string] $ExePath)
+              $existing = Get-Item -LiteralPath $ExePath -Force -ErrorAction SilentlyContinue
+              if ($null -eq $existing -or $existing.PSIsContainer) { return }
+              $backup = "$ExePath.old.$PID"
+              Move-Item -LiteralPath $ExePath -Destination $backup -Force
+              Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+          }
+
+          function Path-Contains {
+              param(
+                  [string] $PathValue,
+                  [string] $Entry
+              )
+              if ([string]::IsNullOrWhiteSpace($PathValue)) { return $false }
+              $needle = $Entry.TrimEnd("\")
+              foreach ($segment in $PathValue.Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)) {
+                  if ($segment.TrimEnd("\") -ieq $needle) { return $true }
+              }
+              return $false
+          }
+
+          function Ensure-UserPathContains {
+              param([string] $Entry)
+              $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+              if (-not (Path-Contains -PathValue $userPath -Entry $Entry)) {
+                  $newUserPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $Entry } else { "$Entry;$userPath" }
+                  [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+              }
+              if (-not (Path-Contains -PathValue $env:Path -Entry $Entry)) {
+                  $env:Path = if ([string]::IsNullOrWhiteSpace($env:Path)) { $Entry } else { "$Entry;$env:Path" }
+              }
+          }
+
+          function Write-AutoUpdateMarker {
+              param(
+                  [string] $ReleaseName,
+                  [bool] $TrackLatest
+              )
+              if ($TrackLatest) {
+                  $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+                  $tempMarker = "$autoUpdateVersion.tmp.$PID"
+                  [System.IO.File]::WriteAllText($tempMarker, $ReleaseName, $utf8NoBom)
+                  Move-Item -LiteralPath $tempMarker -Destination $autoUpdateVersion -Force
+              } elseif (Test-Path -LiteralPath $autoUpdateVersion -PathType Leaf) {
+                  Remove-Item -LiteralPath $autoUpdateVersion -Force
+              }
+          }
+
+          function Activate-Release {
+              param(
+                  [string] $ReleaseDir,
+                  [bool] $TrackLatest
+              )
+              New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
+              Replace-Junction -LinkPath $currentLink -TargetPath $ReleaseDir
+              $releaseName = Split-Path -Leaf $ReleaseDir
+              Write-AutoUpdateMarker -ReleaseName $releaseName -TrackLatest $TrackLatest
+              if ($daemonOnly) { return }
+
+              $currentBinDir = Join-Path $currentLink "bin"
+              $existingBinDir = Get-Item -LiteralPath $binDir -Force -ErrorAction SilentlyContinue
+              $canUseJunction = ($binName -ceq $packageBinName) -and (
+                  $null -eq $existingBinDir -or
+                  ($existingBinDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or
+                  ($existingBinDir.PSIsContainer -and (Get-ChildItem -LiteralPath $binDir -Force | Select-Object -First 1) -eq $null)
+              )
+              if ($canUseJunction) {
+                  # Point the visible bin directory directly at current\bin so
+                  # std::env::current_exe() resolves inside the standalone package
+                  # layout (sandbox helpers, bundled rg, exec-server, and updater).
+                  Replace-Junction -LinkPath $binDir -TargetPath $currentBinDir
+              } else {
+                  # Preserve package_layout in a custom non-empty directory or custom
+                  # command name by launching the packaged entrypoint via a .cmd shim.
+                  New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+                  Remove-StaleExecutableSafely -ExePath (Join-Path $binDir "$binName.exe")
+                  $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+                  $shimPath = Join-Path $binDir "$binName.cmd"
+                  $shimContent = "@echo off`r`n`"$currentBinDir\$packageBinName.exe`" %*`r`n"
+                  [System.IO.File]::WriteAllText($shimPath, $shimContent, $utf8NoBom)
+              }
+              Ensure-UserPathContains -Entry $binDir
+          }
+
+          $normalizedRequest = Normalize-Version -Value $Version
+          $isLatest = $normalizedRequest -eq "latest"
+          $guardRejected = $false
+          $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-fork-install-" + [System.IO.Path]::GetRandomFileName())
+          $stagingDir = $null
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+
+          try {
+              Invoke-WithInstallLock -LockFile $lockPath -Script {
+                  if ($deferSelection -and (Get-Item -LiteralPath (Join-Path $packageRoot "current") -Force -ErrorAction SilentlyContinue)) {
+                      throw "A dedicated daemon is already selected; retry the update."
+                  }
+
+                  if ($env:CODEX_INSTALL_IF_LATEST -eq "1" -or $env:CODEX_INSTALL_IF_CURRENT -eq "1") {
+                      $guardedRelease = $env:CODEX_UPDATE_FROM_RELEASE
+                      if (-not $isLatest -or [string]::IsNullOrWhiteSpace($guardedRelease)) {
+                          if ($env:CODEX_INSTALL_IF_CURRENT -eq "1") {
+                              throw "Guarded updates require the latest release and CODEX_UPDATE_FROM_RELEASE."
+                          }
+                          $script:guardRejected = $true
+                          return
+                      }
+                      $currentResolved = Resolve-DirectoryTarget -Path $currentLink
+                      $expectedResolved = Resolve-DirectoryTarget -Path (Join-Path $releasesDir $guardedRelease)
+                      if ([string]::IsNullOrWhiteSpace($currentResolved) -or
+                          [string]::IsNullOrWhiteSpace($expectedResolved) -or
+                          -not $currentResolved.Equals($expectedResolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+                          if ($env:CODEX_INSTALL_IF_CURRENT -eq "1") {
+                              throw "Daemon selection changed; retry the update."
+                          }
+                          $script:guardRejected = $true
+                          return
+                      }
+                      if ($env:CODEX_INSTALL_IF_CURRENT -ne "1" -and
+                          (-not (Test-Path -LiteralPath $autoUpdateVersion -PathType Leaf) -or
+                          [System.IO.File]::ReadAllText($autoUpdateVersion) -cne $guardedRelease)) {
+                          $script:guardRejected = $true
+                          return
+                      }
+                  }
+
+                  if (Test-Path -LiteralPath $releasesDir -PathType Container) {
+                      Get-ChildItem -LiteralPath $releasesDir -Force -Directory -Filter ".staging.*" -ErrorAction SilentlyContinue |
+                          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                  }
+
+                  $version = Resolve-Version -Value $Version
+                  $tag = "rust-v$version"
+                  $asset = "codex-package-$target.tar.gz"
+                  $baseUrl = if ([string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_BASE_URL)) {
+                      "https://github.com/$repo/releases/download/$tag"
+                  } else {
+                      $env:CODEX_RELEASE_BASE_URL
+                  }
+                  $releaseName = "$version-$target"
+                  $releaseDir = Join-Path $releasesDir $releaseName
+
+                  $installedVersion = Get-InstalledVersion -BinaryPath (Join-Path $releaseDir "bin\$packageBinName.exe")
+                  if ($installedVersion -eq $version -and (Test-ReleaseIsComplete -ReleaseDir $releaseDir)) {
+                      Activate-Release -ReleaseDir $releaseDir -TrackLatest $isLatest
+                      if ($daemonOnly) {
+                          Write-Host "Daemon package $version is already up to date."
+                      } else {
+                          Write-Host "$binName $version is already up to date."
+                      }
+                      return
+                  }
+
+                  if (Test-Path -LiteralPath $releaseDir) {
+                      if ($daemonOnly) {
+                          throw "Refusing to overwrite existing daemon release $releaseDir."
+                      }
+                  }
+
+                  $sumsPath = Join-Path $tempDir "codex-package_SHA256SUMS"
+                  $archivePath = Join-Path $tempDir $asset
+                  Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/codex-package_SHA256SUMS" -OutFile $sumsPath
+                  Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$asset" -OutFile $archivePath
+
+                  $expected = $null
+                  foreach ($line in Get-Content -LiteralPath $sumsPath) {
+                      $fields = $line.Trim() -split "\s+"
+                      if ($fields.Count -ge 2 -and $fields[1].TrimStart("*") -eq $asset -and $fields[0] -match "^[0-9a-fA-F]{64}$") {
+                          $expected = $fields[0]
+                          break
+                      }
+                  }
+                  if (-not $expected) {
+                      throw "Checksum for $asset not found in codex-package_SHA256SUMS."
+                  }
+
+                  $actual = Get-FileSha256Hex -Path $archivePath
+                  if ($actual -ne $expected.ToLowerInvariant()) {
+                      throw "Checksum mismatch for $asset. Expected $expected, got $actual."
+                  }
+
+                  New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
+                  $script:stagingDir = Join-Path $releasesDir ".staging.$releaseName.$PID"
+                  if (Test-Path -LiteralPath $script:stagingDir) {
+                      Remove-Item -LiteralPath $script:stagingDir -Recurse -Force
+                  }
+                  New-Item -ItemType Directory -Force -Path $script:stagingDir | Out-Null
+                  & tar.exe -C $script:stagingDir -xzf $archivePath
+                  if ($LASTEXITCODE -ne 0) {
+                      throw "Failed to extract $asset."
+                  }
+                  if (-not (Test-ReleaseIsComplete -ReleaseDir $script:stagingDir)) {
+                      throw "Downloaded Codex++ package archive is incomplete."
+                  }
+
+                  if (Test-Path -LiteralPath $releaseDir) {
+                      Remove-Item -LiteralPath $releaseDir -Recurse -Force
+                  }
+                  Move-Item -LiteralPath $script:stagingDir -Destination $releaseDir
+                  $script:stagingDir = $null
+
+                  Activate-Release -ReleaseDir $releaseDir -TrackLatest $isLatest
+                  if ($daemonOnly) {
+                      Write-Host "Installed daemon package $version for $target at $releaseDir"
+                  } else {
+                      Write-Host "Installed $binName $version for $target at $releaseDir"
+                      Write-Host "Ensure $binDir is on your PATH."
+                      Write-Host "Restart any running Codex++ processes to use this version."
+                  }
+              }
+          }
+          finally {
+              if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+                  Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+              Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if ($guardRejected) { return }
+          INSTALL_PS1
+          sed -i "s#__RELEASE_REPOSITORY__#${RELEASE_REPOSITORY}#g" dist/install-fork.ps1
+
+      - name: Validate Windows fork installer syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016 # $ tokens are PowerShell syntax, not shell expansions.
+          pwsh -NoProfile -Command '
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              "$env:GITHUB_WORKSPACE/dist/install-fork.ps1",
+              [ref]$tokens,
+              [ref]$parseErrors
+            )
+            foreach ($parseError in $parseErrors) {
+              Write-Error $parseError.Message
+            }
+            exit $parseErrors.Count
+          '
 
       - name: Test fork installer
         shell: bash
