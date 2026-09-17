@@ -129,6 +129,44 @@ impl App {
         self.send_thread_settings_update(app_server, params).await;
     }
 
+    pub(super) async fn sync_active_side_thread_model_setting(
+        &mut self,
+        app_server: &mut AppServerSession,
+        model: String,
+        effort: Option<Option<codex_protocol::openai_models::ReasoningEffort>>,
+    ) -> bool {
+        let Some(mut params) = self.active_thread_model_setting_update_params(model.clone()) else {
+            return false;
+        };
+        if let Some(effort) = effort.as_ref() {
+            params.effort = effort.clone();
+        }
+        params.collaboration_mode = Some(
+            self.chat_widget
+                .effective_collaboration_mode()
+                .with_updates(
+                    Some(model.clone()),
+                    effort,
+                    /*developer_instructions*/ None,
+                ),
+        );
+        params.service_tier = crate::service_tier_resolution::service_tier_update_for_core(
+            self.chat_widget.config_ref().service_tier.as_deref(),
+            self.local_settings.notices.fast_default_opt_out,
+            self.chat_widget.config_ref().features.get(),
+            &model,
+            self.model_catalog.models(),
+        );
+        // Side-conversation model selection must not implicitly broaden permissions. Cyber-model
+        // defaults remain a main-conversation behavior because the side thread explicitly opted
+        // into a model change, not into a permission-profile change.
+        params.permissions = None;
+        params.approval_policy = None;
+        params.approvals_reviewer = None;
+        let updated = self.send_thread_settings_update(app_server, params).await;
+        updated || !app_server.thread_settings_update_supported
+    }
+
     pub(super) fn active_thread_reasoning_setting_update_params(
         &self,
         effort: Option<codex_protocol::openai_models::ReasoningEffort>,
