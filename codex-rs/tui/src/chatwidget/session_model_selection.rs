@@ -71,7 +71,7 @@ impl ChatWidget {
         model: &str,
         effort: Option<&ReasoningEffortConfig>,
     ) -> PickerScope {
-        if self.provider_requires_session_selection() {
+        if self.active_side_conversation || self.provider_requires_session_selection() {
             return PickerScope::Session;
         }
         if self.thread_params_mode != crate::ThreadParamsMode::Cloud
@@ -102,10 +102,15 @@ impl ChatWidget {
         let key = key_hint::plain(KeyCode::Char('s'));
         let keymap = self.bottom_pane.list_keymap();
         let scope = self.picker_scope(&model, effort.as_ref());
+        let session_label = if self.active_side_conversation {
+            " side conversation"
+        } else {
+            " session"
+        };
         let mut hints = Vec::new();
         if let Some(accept) = keymap.primary_hint(ListAction::Accept) {
             let label = match scope {
-                PickerScope::Session => " session",
+                PickerScope::Session => session_label,
                 PickerScope::PlanPrompt => " scope · ",
                 PickerScope::Default if effort == Some(ReasoningEffortConfig::Ultra) => " apply · ",
                 PickerScope::Default => " default · ",
@@ -113,7 +118,7 @@ impl ChatWidget {
             hints.extend([accept.into(), label.dim()]);
         }
         if !matches!(scope, PickerScope::Session) || hints.is_empty() {
-            hints.extend([key.into(), " session".dim()]);
+            hints.extend([key.into(), session_label.dim()]);
         }
         if let Some(cancel) = keymap.primary_hint(ListAction::Cancel) {
             hints.extend([" · ".dim(), cancel.into(), " back".dim()]);

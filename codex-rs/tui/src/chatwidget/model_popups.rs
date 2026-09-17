@@ -80,10 +80,12 @@ impl ChatWidget {
     }
 
     fn model_picker_header(&self, mut header: Vec<Line<'static>>) -> Box<dyn Renderable> {
-        if self.provider_requires_session_selection() {
-            if self.model_catalog.provider().is_none() {
-                header.push("Showing the server’s default models.".dim().into());
-            }
+        if self.provider_requires_session_selection() && self.model_catalog.provider().is_none() {
+            header.push("Showing the server’s default models.".dim().into());
+        }
+        if self.active_side_conversation {
+            header.push("Changes apply only to this side conversation.".dim().into());
+        } else if self.provider_requires_session_selection() {
             header.push("Changes apply only to this session.".dim().into());
         }
         Box::new(Paragraph::new(header).wrap(Wrap { trim: false }))
@@ -392,12 +394,16 @@ impl ChatWidget {
             return false;
         }
 
-        // Prompt whenever the selection is not a true no-op for both:
+        // Side conversations apply the selection only to their own thread, so there
+        // is no global Plan-mode/default scope to choose.
+        let model_selection_is_for_main_conversation = !self.active_side_conversation;
+        // Main conversations still ask whenever this is not a true no-op for both:
         // 1) the active Plan-mode effective reasoning, and
         // 2) the stored global defaults that would be updated by the fallback path.
-        selected_effort != self.effective_reasoning_effort()
-            || selected_model != self.current_collaboration_mode.model()
-            || selected_effort != self.current_collaboration_mode.reasoning_effort()
+        model_selection_is_for_main_conversation
+            && (selected_effort != self.effective_reasoning_effort()
+                || selected_model != self.current_collaboration_mode().model()
+                || selected_effort != self.current_collaboration_mode().reasoning_effort())
     }
 
     pub(crate) fn open_plan_reasoning_scope_prompt(
