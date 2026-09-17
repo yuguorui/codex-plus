@@ -1283,34 +1283,74 @@ impl App {
                 }
             },
             AppEvent::UpdateReasoningEffort(effort) => {
-                self.on_update_reasoning_effort(effort.clone());
-                self.sync_active_thread_reasoning_setting(app_server, effort)
-                    .await;
+                // Main conversations retain the existing behavior: update the app-wide
+                // in-memory default and sync that setting to the active thread.
+                if !self.active_side_conversation() {
+                    self.on_update_reasoning_effort(effort.clone());
+                    self.sync_active_thread_reasoning_setting(app_server, effort)
+                        .await;
+                } else {
+                    // Side-conversation selections are ephemeral and thread-local: update
+                    // the visible side thread only, with no app-wide default mutation.
+                    self.set_active_thread_reasoning_without_default(effort.clone());
+                    if let Some(mut params) =
+                        self.active_thread_reasoning_setting_update_params(effort.clone())
+                    {
+                        params.collaboration_mode =
+                            Some(self.chat_widget.effective_collaboration_mode());
+                        self.send_thread_settings_update(app_server, params).await;
+                    }
+                    let effort_label = Self::reasoning_label(effort.as_ref());
+                    self.chat_widget.add_info_message(
+                        format!("Reasoning effort set to {effort_label} for this side conversation"),
+                        /*hint*/ None,
+                    );
+                }
             }
             AppEvent::UpdateLunaReserveReasoning { thread_id, effort } => {
                 self.update_luna_reserve_reasoning(app_server, thread_id, effort)
                     .await;
             }
             AppEvent::UpdateModel(model) => {
-                if self
-                    .active_thread_model_setting_update_params(model.clone())
-                    .is_some_and(|params| params.permissions.is_some())
-                    && self.reject_pending_permission_change()
-                {
-                    return Ok(AppRunControl::Continue);
-                }
-                let model_changed = self.chat_widget.current_model() != model
-                    || self.chat_widget.current_collaboration_mode().model() != model;
-                if model_changed {
+                // Main conversations retain model-specific permission defaults and app-wide
+                // runtime state updates. Side conversations update only the visible thread.
+                if !self.active_side_conversation() {
+                    if self
+                        .active_thread_model_setting_update_params(model.clone())
+                        .is_some_and(|params| params.permissions.is_some())
+                        && self.reject_pending_permission_change()
+                    {
+                        return Ok(AppRunControl::Continue);
+                    }
+                    let model_changed = self.chat_widget.current_model() != model
+                        || self.chat_widget.current_collaboration_mode().model() != model;
+                    if model_changed {
+                        self.chat_widget.set_model(&model);
+                        self.sync_active_thread_model_setting(app_server, model, /*effort*/ None)
+                            .await;
+                        self.sync_active_thread_service_tier_to_cached_session().await;
+                    }
+                } else {
                     self.chat_widget.set_model(&model);
-                    self.sync_active_thread_model_setting(app_server, model, /*effort*/ None)
-                        .await;
-                    self.sync_active_thread_service_tier_to_cached_session()
-                        .await;
+                    self.sync_active_side_thread_model_setting(
+                        app_server,
+                        model,
+                        /*effort*/ None,
+                    )
+                    .await;
                 }
             }
             AppEvent::ApplyModelSelection { model, effort } => {
-                if app_server.thread_params_mode().settings_owner()
+                if self.active_side_conversation() {
+                    self.chat_widget.set_model(&model);
+                    self.set_active_thread_reasoning_without_default(effort.clone());
+                    self.sync_active_side_thread_model_setting(app_server, model.clone(), effort)
+                        .await;
+                    self.chat_widget.add_info_message(
+                        format!("Model changed to {model} for this side conversation"),
+                        /*hint*/ None,
+                    );
+                } else if app_server.thread_params_mode().settings_owner()
                     == ThreadSettingsOwner::Server
                 {
                     self.select_session_model(
@@ -1418,7 +1458,28 @@ impl App {
             }
             AppEvent::ApplyAdvancedReasoning { model, effort } => {
                 self.request_follow_transcript();
-                if app_server.thread_params_mode().settings_owner()
+                if self.active_side_conversation() {
+                    // Advanced reasoning in a side conversation is thread-local. Apply it to
+                    // the active side thread without selecting a new default effort, broadening
+                    // permissions, or persisting a model default.
+                    self.chat_widget.set_model(&model);
+                    self.set_active_thread_reasoning_without_default(Some(effort.clone()));
+                    self.sync_active_side_thread_model_setting(
+                        app_server,
+                        model.clone(),
+                        Some(effort.clone()),
+                    )
+                    .await;
+                    self.chat_widget.add_info_message(
+                        format!("Model changed to {model} {effort} for this side conversation"),
+                        /*hint*/ None,
+                    );
+                    if let Some(model) = sparkle_model.as_ref() {
+                        self.chat_widget
+                            .on_sparkle_model_selected_from_picker(model);
+                    }
+                    return Ok(AppRunControl::Continue);
+                } else if app_server.thread_params_mode().settings_owner()
                     == ThreadSettingsOwner::Server
                 {
                     self.select_session_model(
