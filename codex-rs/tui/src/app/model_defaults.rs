@@ -198,8 +198,14 @@ impl App {
             .await
         {
             Ok(DefaultSave::SessionOnly) => {
+                let is_side_conversation = self.active_side_conversation();
                 self.chat_widget.add_info_message(
-                    session_model_confirmation(&model, effort.as_ref(), /*service_tier*/ None),
+                    session_model_confirmation(
+                        &model,
+                        effort.as_ref(),
+                        /*service_tier*/ None,
+                        is_side_conversation,
+                    ),
                     /*hint*/ None,
                 );
                 DefaultSave::SessionOnly
@@ -341,8 +347,12 @@ impl App {
                 );
                 return;
             };
-            let mut message =
-                session_model_confirmation(&model, effort.as_ref(), service_tier.as_deref());
+            let mut message = session_model_confirmation(
+                &model,
+                effort.as_ref(),
+                service_tier.as_deref(),
+                self.active_side_conversation(),
+            );
             match app_server.stage_cloud_model_selection(thread_id, preset, effort.clone()) {
                 Ok(dropped_tier) => {
                     if matches!(scope, ModelSelectionScope::CloudDefault)
@@ -391,6 +401,7 @@ impl App {
         service_tier: Option<String>,
         upgrade: bool,
     ) -> Option<String> {
+        let is_side_conversation = self.active_side_conversation();
         // Changing effort or speed for the effective model must preserve permissions.
         let model_changed = self.chat_widget.current_model() != model;
         let params = if model_changed {
@@ -399,6 +410,12 @@ impl App {
             self.active_thread_reasoning_setting_update_params(effort.clone())
         };
         if let Some(mut params) = params {
+            if is_side_conversation {
+                // Side-conversation model selection must not implicitly broaden permissions.
+                params.permissions = None;
+                params.approval_policy = None;
+                params.approvals_reviewer = None;
+            }
             if params.permissions.is_some() && self.reject_pending_permission_change() {
                 return None;
             }
@@ -466,24 +483,29 @@ impl App {
         if model_changed {
             self.chat_widget.set_model(&model);
         }
-        if !in_plan_mode
-            || (self.chat_widget.current_collaboration_mode().model() == model
-                && (ultra || clear_default_ultra))
-        {
-            let default_effort = if in_plan_mode && effort == Some(ReasoningEffort::Persistent) {
-                self.config.model_reasoning_effort.clone()
-            } else {
-                effort.clone()
-            };
-            self.chat_widget.set_reasoning_effort(default_effort);
-        }
-        if in_plan_mode || ultra || clear_plan_ultra {
-            let plan_effort = if !in_plan_mode && effort == Some(ReasoningEffort::Persistent) {
-                self.config.plan_mode_reasoning_effort.clone()
-            } else {
-                effort.clone()
-            };
-            self.chat_widget.set_plan_mode_reasoning_effort(plan_effort);
+        if is_side_conversation {
+            self.set_active_thread_reasoning_without_default(effort.clone());
+        } else {
+            if !in_plan_mode
+                || (self.chat_widget.current_collaboration_mode().model() == model
+                    && (ultra || clear_default_ultra))
+            {
+                let default_effort = if in_plan_mode && effort == Some(ReasoningEffort::Persistent)
+                {
+                    self.config.model_reasoning_effort.clone()
+                } else {
+                    effort.clone()
+                };
+                self.chat_widget.set_reasoning_effort(default_effort);
+            }
+            if in_plan_mode || ultra || clear_plan_ultra {
+                let plan_effort = if !in_plan_mode && effort == Some(ReasoningEffort::Persistent) {
+                    self.config.plan_mode_reasoning_effort.clone()
+                } else {
+                    effort.clone()
+                };
+                self.chat_widget.set_plan_mode_reasoning_effort(plan_effort);
+            }
         }
         if let Some(service_tier) = service_tier.as_ref() {
             self.chat_widget
@@ -491,7 +513,12 @@ impl App {
         }
         self.sync_active_thread_service_tier_to_cached_session()
             .await;
-        let message = session_model_confirmation(&model, effort.as_ref(), service_tier.as_deref());
+        let message = session_model_confirmation(
+            &model,
+            effort.as_ref(),
+            service_tier.as_deref(),
+            is_side_conversation,
+        );
         Some(message)
     }
 
@@ -583,6 +610,7 @@ fn session_model_confirmation(
     model: &str,
     effort: Option<&ReasoningEffort>,
     service_tier: Option<&str>,
+    is_side_conversation: bool,
 ) -> String {
     let mut message = format!("Model changed to {model}");
     if let Some(label) = App::reasoning_label_for(model, effort) {
@@ -599,6 +627,10 @@ fn session_model_confirmation(
             service_tier
         });
     }
-    message.push_str(" for this session only");
+    if is_side_conversation {
+        message.push_str(" for this side conversation");
+    } else {
+        message.push_str(" for this session only");
+    }
     message
 }
