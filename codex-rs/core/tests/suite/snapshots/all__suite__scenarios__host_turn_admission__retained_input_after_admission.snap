@@ -16,7 +16,7 @@ Scenario: The admitted turn receives input retained after denial and interruptio
     Interrupted before admission.
 04:message/user:
     <turn_aborted>
-    The user interrupted the previous turn on purpose. Any running unified exec processes may still be runni...mands were aborted, they may have partially executed. [hash=8a46c957943b77f4]
+    The user interrupted the previous turn on purpose. This means the agent stopped waiting for pending resu...tructively verify its outcome or current state first. [hash=371440a395d5704c]
     </turn_aborted>
 05:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>

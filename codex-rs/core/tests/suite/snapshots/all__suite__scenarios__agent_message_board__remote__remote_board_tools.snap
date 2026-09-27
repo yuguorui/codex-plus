@@ -12,7 +12,7 @@ Scenario: Remote board tools and active-turn notifications share the existing se
     This turn will be interrupted during notification setup.
 02:message/developer:
     <turn_aborted>
-    The previous turn was interrupted on purpose. Any running unified exec processes may still be running in...mands were aborted, they may have partially executed. [hash=cee256d92b55ad65]
+    The previous turn was interrupted on purpose. This means the agent stopped waiting for pending results; ...tructively verify its outcome or current state first. [hash=04134b962e948173]
     </turn_aborted>
 03:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
