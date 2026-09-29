@@ -50,6 +50,7 @@ class PackageInputs:
     bwrap_bin: Path | None
     codex_command_runner_bin: Path | None
     codex_windows_sandbox_setup_bin: Path | None
+    responses_api_proxy_bin: Path | None = None
 
 
 PACKAGE_VARIANTS: dict[str, PackageVariant] = {
