@@ -8,8 +8,10 @@ Usage: build-codex-package-archive.sh \
   --bundle <primary|app-server> \
   --entrypoint-dir <dir> \
   --archive-dir <dir> \
+  [--entrypoint-stem <name>] \
   [--bwrap-bin <path>] \
   [--code-mode-host-bin <path>] \
+  [--responses-api-proxy-bin <path>] \
   [--rg-bin <path>] \
   [--codex-command-runner-bin <path>] \
   [--codex-windows-sandbox-setup-bin <path>] \
@@ -22,6 +24,7 @@ target=""
 bundle=""
 entrypoint_dir=""
 archive_dir=""
+entrypoint_stem=""
 target_suffixed_entrypoint="false"
 resource_args=()
 bwrap_bin_provided="false"
@@ -49,6 +52,10 @@ while [[ $# -gt 0 ]]; do
       archive_dir="${2:?--archive-dir requires a value}"
       shift 2
       ;;
+    --entrypoint-stem)
+      entrypoint_stem="${2:?--entrypoint-stem requires a value}"
+      shift 2
+      ;;
     --bwrap-bin)
       resource_args+=(--bwrap-bin "${2:?--bwrap-bin requires a value}")
       bwrap_bin_provided="true"
@@ -57,6 +64,10 @@ while [[ $# -gt 0 ]]; do
     --code-mode-host-bin)
       resource_args+=(--code-mode-host-bin "${2:?--code-mode-host-bin requires a value}")
       code_mode_host_bin_provided="true"
+      shift 2
+      ;;
+    --responses-api-proxy-bin)
+      resource_args+=(--responses-api-proxy-bin "${2:?--responses-api-proxy-bin requires a value}")
       shift 2
       ;;
     --rg-bin)
@@ -198,6 +209,9 @@ python_args=(
 )
 if [[ -z "$voice_release_dir" ]]; then
   python_args+=(--archive-output "$gzip_archive_path" --archive-output "$zstd_archive_path")
+fi
+if [[ -n "$entrypoint_stem" ]]; then
+  python_args+=(--entrypoint-stem "$entrypoint_stem")
 fi
 if ((${#resource_args[@]} > 0)); then
   python_args+=("${resource_args[@]}")
