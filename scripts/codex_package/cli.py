@@ -2,6 +2,7 @@
 
 import argparse
 import re
+from dataclasses import replace
 import tempfile
 from pathlib import Path
 
@@ -151,6 +152,20 @@ def create_parser() -> argparse.ArgumentParser:
         help="Optional prebuilt codex-exec-server executable. If omitted, build it with Cargo.",
     )
     parser.add_argument(
+        "--responses-api-proxy-bin",
+        type=Path,
+        help=(
+            "Optional prebuilt codex-responses-api-proxy executable to include in bin/."
+        ),
+    )
+    parser.add_argument(
+        "--entrypoint-stem",
+        help=(
+            "Optional package entrypoint filename stem. The target executable "
+            "suffix is still added on Windows."
+        ),
+    )
+    parser.add_argument(
         "--bwrap-bin",
         type=Path,
         help=(
@@ -198,6 +213,9 @@ def assemble_package(args: argparse.Namespace) -> Path:
     """Build the directory before optional downstream additions and archiving."""
     spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
     variant = PACKAGE_VARIANTS[args.variant]
+    if args.entrypoint_stem is not None:
+        validate_entrypoint_stem(args.entrypoint_stem)
+        variant = replace(variant, executable_stem=args.entrypoint_stem)
     package_dir_arg = getattr(args, "package_dir", None)
     package_dir = (
         package_dir_arg.resolve()
@@ -241,6 +259,11 @@ def assemble_package(args: argparse.Namespace) -> Path:
             "--codex-windows-sandbox-setup-bin",
         ),
     )
+    responses_api_proxy_bin = resolve_optional_input_path(
+        args.responses_api_proxy_bin,
+        "prebuilt responses API proxy executable",
+        "--responses-api-proxy-bin",
+    )
     inputs = PackageInputs(
         entrypoint_bin=source_outputs.entrypoint_bin,
         code_mode_host_bin=source_outputs.code_mode_host_bin,
@@ -249,14 +272,23 @@ def assemble_package(args: argparse.Namespace) -> Path:
         bwrap_bin=source_outputs.bwrap_bin,
         codex_command_runner_bin=source_outputs.codex_command_runner_bin,
         codex_windows_sandbox_setup_bin=source_outputs.codex_windows_sandbox_setup_bin,
+        responses_api_proxy_bin=responses_api_proxy_bin,
     )
     prepare_package_dir(package_dir, force=args.force)
     build_package_dir(package_dir, args.package_version, variant, spec, inputs)
-    for filename, prebuilt in (
+    strip_candidates = [
         (variant.entrypoint_name(spec), args.entrypoint_bin),
         (f"codex-code-mode-host{spec.exe_suffix}", args.code_mode_host_bin),
         (f"codex-exec-server{spec.exe_suffix}", args.exec_server_bin),
-    ):
+    ]
+    if responses_api_proxy_bin is not None:
+        strip_candidates.append(
+            (
+                f"codex-responses-api-proxy{spec.exe_suffix}",
+                args.responses_api_proxy_bin,
+            )
+        )
+    for filename, prebuilt in strip_candidates:
         if args.strip == "all" or (
             args.strip == "auto"
             and args.cargo_profile == "release"
@@ -290,3 +322,10 @@ def resolve_optional_input_path(
         return None
 
     return resolve_input_path(explicit_path, description, flag_name)
+
+
+def validate_entrypoint_stem(entrypoint_stem: str) -> None:
+    if not entrypoint_stem:
+        raise RuntimeError("--entrypoint-stem must not be empty.")
+    if "/" in entrypoint_stem or "\\" in entrypoint_stem:
+        raise RuntimeError("--entrypoint-stem must be a filename stem, not a path.")

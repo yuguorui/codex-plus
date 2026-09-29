@@ -60,6 +60,12 @@ def build_package_dir(
         bin_dir / f"codex-exec-server{spec.exe_suffix}",
         is_windows=spec.is_windows,
     )
+    if inputs.responses_api_proxy_bin is not None:
+        copy_executable(
+            inputs.responses_api_proxy_bin,
+            bin_dir / f"codex-responses-api-proxy{spec.exe_suffix}",
+            is_windows=spec.is_windows,
+        )
     copy_executable(inputs.rg_bin, path_dir / spec.rg_name, is_windows=spec.is_windows)
 
     if inputs.bwrap_bin is not None:
