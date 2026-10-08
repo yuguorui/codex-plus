@@ -871,7 +871,8 @@ async fn manual_interrupt_restores_pending_steers_to_composer() {
 }
 
 #[tokio::test]
-async fn esc_interrupt_sends_all_pending_steers_immediately_and_keeps_existing_draft() {
+async fn esc_interrupt_sends_all_pending_steers_after_double_press_window_and_keeps_existing_draft()
+{
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     chat.on_task_started();
@@ -914,6 +915,7 @@ async fn esc_interrupt_sends_all_pending_steers_immediately_and_keeps_existing_d
         .set_composer_text("still editing".to_string(), Vec::new(), Vec::new());
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    expire_pending_steer_escape_cancel(&mut chat);
     next_interrupt_op(&mut op_rx);
 
     chat.on_interrupted_turn(TurnAbortReason::Interrupted);
@@ -962,6 +964,7 @@ async fn interrupted_steer_precedes_queued_follow_ups_after_parking() {
     });
     assert!(chat.queue_user_message("queued follow-up".into()));
     chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    expire_pending_steer_escape_cancel(&mut chat);
     next_interrupt_op(&mut op_rx);
 
     chat.park_view(crate::backend_id::BackendId::new().thread(thread_id));
@@ -1004,6 +1007,7 @@ async fn esc_with_pending_steers_overrides_agent_command_interrupt_behavior() {
     chat.bottom_pane
         .set_composer_text("/subagents ".to_string(), Vec::new(), Vec::new());
     chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    expire_pending_steer_escape_cancel(&mut chat);
 
     next_interrupt_op(&mut op_rx);
     assert_eq!(chat.bottom_pane.composer_text(), "/subagents ");
@@ -1507,6 +1511,7 @@ async fn last_steer_receipt_arrives_between_esc_and_interrupt() {
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
     next_submit_op(&mut op_rx);
     chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    expire_pending_steer_escape_cancel(&mut chat);
     next_interrupt_op(&mut op_rx);
 
     complete_user_message(&mut chat, "user-1", "correction");
