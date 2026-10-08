@@ -165,6 +165,8 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
+        // A manual submission is an explicit retry after a pre-send validation failure.
+        self.input_queue.failed_before_send = false;
         self.dismiss_turn_welcome(/*replay_kind*/ None);
         if !self.app_event_tx.view_focused()
             || self.input_queue.rate_limit_recovery_pending
