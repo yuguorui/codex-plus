@@ -665,6 +665,30 @@ impl TurnInputQueue {
         std::mem::take(self).into_items()
     }
 
+    /// Remove the requested pending user inputs before they are drained into a
+    /// model request. Returns requested IDs in request order for inputs that
+    /// were still pending.
+    pub(crate) fn remove_user_inputs(&mut self, client_ids: &[String]) -> Vec<String> {
+        client_ids
+            .iter()
+            .filter(|client_id| {
+                self.items.iter().any(|entry| {
+                    matches!(&entry.input, TurnInput::UserInput { client_id: Some(id), .. } if id == *client_id)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|client_id| {
+                let position = self.items.iter().position(|entry| {
+                    matches!(&entry.input, TurnInput::UserInput { client_id: Some(id), .. } if *id == client_id)
+                })?;
+                self.items.remove(position);
+                Some(client_id)
+            })
+            .collect()
+    }
+
     pub(crate) fn has_user_input(&self) -> bool {
         self.items
             .iter()
