@@ -1954,6 +1954,11 @@ impl MessageProcessor {
                     .turn_steer(&request_id, params, &self.thread_processor.background_tasks)
                     .await
             }
+            ClientRequest::TurnSteerCancel { params, .. } => {
+                self.turn_processor
+                    .turn_steer_cancel(&request_id, params)
+                    .await
+            }
             ClientRequest::TurnSettingsUpdate { params, .. } => {
                 self.turn_processor
                     .turn_settings_update(&request_id, params)
