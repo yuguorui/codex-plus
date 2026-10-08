@@ -20,6 +20,9 @@ pub(crate) enum KeyEventAction {
     },
 }
 
+/// Window in which a second press of the pending-steer interrupt binding cancels all pending steers.
+const PENDING_STEER_DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(250);
+
 impl ChatWidget {
     pub(crate) fn current_patch_approval(&self) -> Option<(ThreadId, &str)> {
         let patch = self.bottom_pane.current_patch_approval()?;
@@ -242,6 +245,7 @@ impl ChatWidget {
         if self.handle_question_key(key_event) {
             return KeyEventAction::None;
         }
+        self.observe_pending_steer_escape_cancel(key_event);
         if self.bottom_pane.has_active_view()
             && !matches!(
                 key_event,
@@ -410,29 +414,47 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        let pending = &self.input_queue.pending_steers;
-        let retry_queued = interrupt
-            && self
-                .input_queue
-                .queued_user_messages
-                .iter()
-                .filter_map(QueuedUserMessage::steer_turn_id)
-                .any(|turn| Some(turn) == self.last_turn_id());
+        let retry_queued = interrupt && self.has_retry_queued_steer_for_active_turn();
         if interrupt
-            && (!pending.is_empty() || retry_queued)
+            && self.input_queue.pending_steers.is_empty()
+            && retry_queued
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
         {
-            // Esc still stops the turn when the only steer is waiting for a receipt.
-            self.input_queue.submit_pending_steers_after_interrupt =
-                retry_queued || pending.iter().any(|steer| !steer.needs_confirmation);
+            self.input_queue.submit_pending_steers_after_interrupt = true;
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {
                 self.input_queue.submit_pending_steers_after_interrupt = false;
             }
             return KeyEventAction::None;
+        }
+
+        if self.chat_keymap.cancel_pending_steers.is_pressed(key_event)
+            && !self.input_queue.pending_steers.is_empty()
+            && self.bottom_pane.is_task_running()
+            && self.bottom_pane.no_modal_or_popup_active()
+            && !self.should_handle_vim_insert_escape(key_event)
+        {
+            self.request_cancel_all_pending_steers();
+            return KeyEventAction::None;
+        }
+
+        if key_event.kind == KeyEventKind::Press
+            && self.chat_keymap.interrupt_turn.is_pressed(key_event)
+            && !self.input_queue.pending_steers.is_empty()
+            && self.bottom_pane.is_task_running()
+            && self.bottom_pane.no_modal_or_popup_active()
+            && !self.should_handle_vim_insert_escape(key_event)
+        {
+            if !self.chat_keymap.cancel_pending_steers.is_empty() {
+                self.interrupt_and_send_pending_steers();
+                return KeyEventAction::None;
+            }
+            if self.handle_pending_steer_double_escape(key_event) {
+                return KeyEventAction::None;
+            }
         }
 
         if self.handle_plugins_popup_key_event(key_event) {
@@ -499,6 +521,116 @@ impl ChatWidget {
         ));
         self.request_redraw();
         false
+    }
+
+    fn pending_steer_interrupt_context_active(&self) -> bool {
+        !self.input_queue.pending_steers.is_empty()
+            && self.bottom_pane.is_task_running()
+            && self.bottom_pane.no_modal_or_popup_active()
+            && !self.review.is_review_mode
+    }
+
+    fn clear_pending_steer_escape_cancel(&mut self) {
+        if self.pending_steer_escape_cancel.take().is_some() {
+            self.bottom_pane
+                .set_pending_steer_escape_cancel_armed(/*armed*/ false);
+        }
+    }
+
+    fn observe_pending_steer_escape_cancel(&mut self, key_event: KeyEvent) {
+        let Some(state) = self.pending_steer_escape_cancel else {
+            return;
+        };
+        if key_event.kind != KeyEventKind::Press {
+            return;
+        }
+        let completes = state.interrupt_key.is_press(key_event)
+            && self.pending_steer_interrupt_context_active();
+        if !completes {
+            self.clear_pending_steer_escape_cancel();
+            if self.pending_steer_interrupt_context_active() {
+                self.interrupt_and_send_pending_steers();
+            }
+        }
+    }
+
+    fn handle_pending_steer_double_escape(&mut self, key_event: KeyEvent) -> bool {
+        let now = Instant::now();
+        if let Some(state) = self.pending_steer_escape_cancel.take() {
+            let within_window = now < state.expires_at;
+            if within_window && state.interrupt_key.is_press(key_event) {
+                self.bottom_pane
+                    .set_pending_steer_escape_cancel_armed(/*armed*/ false);
+                self.request_cancel_all_pending_steers();
+                return true;
+            }
+
+            self.bottom_pane
+                .set_pending_steer_escape_cancel_armed(/*armed*/ false);
+            if !within_window && self.pending_steer_interrupt_context_active() {
+                self.interrupt_and_send_pending_steers();
+                return true;
+            }
+        }
+
+        let expires_at = now + PENDING_STEER_DOUBLE_ESCAPE_WINDOW;
+        self.pending_steer_escape_cancel = Some(PendingSteerEscapeCancel {
+            interrupt_key: KeyBinding::from_event(key_event),
+            expires_at,
+        });
+        self.bottom_pane
+            .set_pending_steer_escape_cancel_armed(/*armed*/ true);
+        self.frame_requester
+            .schedule_frame_in(PENDING_STEER_DOUBLE_ESCAPE_WINDOW);
+        true
+    }
+
+    fn has_retry_queued_steer_for_active_turn(&self) -> bool {
+        self.input_queue
+            .queued_user_messages
+            .iter()
+            .filter_map(QueuedUserMessage::steer_turn_id)
+            .any(|turn| Some(turn) == self.last_turn_id())
+    }
+
+    fn interrupt_and_send_pending_steers(&mut self) {
+        let retry_queued = self.has_retry_queued_steer_for_active_turn();
+        // Esc still stops the turn when the only steer is waiting for a receipt.
+        self.input_queue.submit_pending_steers_after_interrupt = retry_queued
+            || self
+                .input_queue
+                .pending_steers
+                .iter()
+                .any(|steer| !steer.needs_confirmation);
+        if self.submit_op(AppCommand::interrupt()) {
+            self.pause_active_goal_for_interrupt();
+        } else {
+            self.input_queue.submit_pending_steers_after_interrupt = false;
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn handle_pending_steer_escape_cancel_tick(&mut self) {
+        let Some(state) = self.pending_steer_escape_cancel else {
+            return;
+        };
+        if !self.pending_steer_interrupt_context_active() {
+            self.clear_pending_steer_escape_cancel();
+            return;
+        }
+        let now = Instant::now();
+        if now < state.expires_at {
+            self.frame_requester
+                .schedule_frame_in(state.expires_at - now);
+            return;
+        }
+
+        self.pending_steer_escape_cancel = None;
+        self.bottom_pane
+            .set_pending_steer_escape_cancel_armed(/*armed*/ false);
+        if self.pending_steer_interrupt_context_active() {
+            self.interrupt_and_send_pending_steers();
+        }
     }
 
     /// Attach a clipboard paste, deferring model validation while the draft awaits its destination.
