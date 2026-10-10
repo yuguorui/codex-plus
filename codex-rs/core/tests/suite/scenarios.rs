@@ -129,6 +129,7 @@ use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
+use core_test_support::responses::start_websocket_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::stdio_server_bin;
@@ -3212,59 +3213,62 @@ throw 'boom';"#,
 async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    // Keep the first response unfinished until after the replacement request.
-    let (release_interrupted_response, interrupted_response_gate) = oneshot::channel();
     let mut commentary = ev_assistant_message("commentary", "I will draft the update.");
     commentary["item"]["phase"] = json!("commentary");
-    let (streaming, _completions) = start_streaming_sse_server(vec![
+    let mut interrupted = ev_completed("");
+    interrupted["type"] = json!("response.incomplete");
+    interrupted["response"]["status"] = json!("incomplete");
+    interrupted["response"]["incomplete_details"] = json!({"reason": "interrupted"});
+    // Use Responses Lite over WebSocket (the transport with native server-side
+    // interrupt support) and empty completion IDs so each response.create carries
+    // the full request input for the context snapshot.
+    let server = start_websocket_server(vec![vec![
+        vec![ev_response_created(""), ev_completed("")],
         vec![
-            StreamingSseChunk {
-                gate: None,
-                body: sse(vec![
-                    ev_response_created("interrupted-response"),
-                    commentary,
-                    ev_message_item_added("unfinished-message", ""),
-                    ev_output_text_delta("The launch is "),
-                ]),
-            },
-            StreamingSseChunk {
-                gate: Some(interrupted_response_gate),
-                body: sse(vec![
-                    ev_assistant_message("unfinished-message", "The launch is tomorrow."),
-                    ev_completed("interrupted-response"),
-                ]),
-            },
+            ev_response_created("interrupted-response"),
+            commentary,
+            ev_message_item_added("unfinished-message", ""),
+            ev_output_text_delta("The launch is "),
         ],
-        vec![StreamingSseChunk {
-            gate: None,
-            body: sse(vec![
-                ev_response_created("replacement-response"),
-                ev_assistant_message("final", "The customer update is ready."),
-                ev_completed("replacement-response"),
-            ]),
-        }],
-    ])
+        vec![
+            json!({
+                "type": "response.interrupt.accepted",
+                "response_id": "interrupted-response",
+                "sequence_number": 4,
+            }),
+            json!({
+                "type": "response.output_item.interrupted",
+                "response_id": "interrupted-response",
+                "item_id": "unfinished-message",
+                "output_index": 1,
+                "sequence_number": 5,
+            }),
+            interrupted,
+        ],
+        vec![
+            ev_response_created("replacement-response"),
+            ev_assistant_message("final", "The customer update is ready."),
+            ev_completed("replacement-response"),
+        ],
+    ]])
     .await;
     let config_server = start_mock_server().await;
-    let base_url = format!("{}/v1", streaming.uri());
+    let base_url = format!("{}/v1", server.uri());
     let test = test_codex()
         .with_model("gpt-6-astra")
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             configure_scenario_catalog(config);
             config.model_provider.base_url = Some(base_url);
-            config.model_provider.supports_websockets = false;
+            config.model_provider.supports_websockets = true;
             config
                 .features
                 .enable(Feature::InstantInterrupt)
                 .expect("enable instant interrupt");
-            config
-                .features
-                .disable(Feature::EnableRequestCompression)
-                .expect("disable compression for the streaming test server");
         })
         .build_with_auto_env(&config_server)
         .await?;
+    server.wait_for_warmup(/*connection_index*/ 0).await?;
 
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![text(
@@ -3284,12 +3288,6 @@ async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
             "Make it a customer update.",
         )]))
         .await?;
-    // A replacement request must arrive while the original stream is still held open.
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        streaming.wait_for_request_count(/*count*/ 2),
-    )
-    .await?;
     let completed = tokio::time::timeout(
         Duration::from_secs(10),
         wait_for_event_match(&test.codex, |event| match event {
@@ -3304,13 +3302,18 @@ async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
         completed.error
     );
 
-    let requests = streaming
-        .requests()
-        .await
-        .iter()
-        .map(|body| serde_json::from_slice(body))
-        .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
-    assert_eq!(requests.len(), 2);
+    let connection = server.single_connection();
+    assert_eq!(connection.len(), 4);
+    assert_eq!(connection[0].body_json()["generate"], false);
+    assert_eq!(
+        connection[2].body_json(),
+        json!({
+            "type": "response.interrupt",
+            "response_id": "interrupted-response",
+            "mode": "discard_partial_items",
+        })
+    );
+    let requests = vec![connection[1].body_json(), connection[3].body_json()];
     let replacement = serde_json::to_string(&requests[1])?;
     assert!(replacement.contains("I will draft the update."));
     assert!(replacement.contains("Make it a customer update."));
@@ -3323,8 +3326,7 @@ async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
     );
     insta::assert_snapshot!("astra_input_interrupts_response", snapshot);
     test.codex.shutdown_and_wait().await?;
-    drop(release_interrupted_response);
-    streaming.shutdown().await;
+    server.shutdown().await;
     Ok(())
 }
 
