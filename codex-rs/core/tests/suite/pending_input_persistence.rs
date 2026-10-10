@@ -327,17 +327,12 @@ async fn steered_input_checkpoint_controls_next_request(
             turn_id
         }
     );
-    let first_completed = match inference_completion {
-        InferenceCompletion::Response => {
-            // Without preemption, steering waits for the existing inference stream.
-            assert!(checkpoint_requests.try_recv().is_err());
-            first_completed.send(()).expect("finish original inference");
-            None
-        }
-        // Keep the first response gated until the follow-up request proves that
-        // interruption, rather than server completion, advanced the turn.
-        InferenceCompletion::Interrupt => Some(first_completed),
-    };
+    // Non-native HTTP SSE streams do not preempt on user input even when
+    // InstantInterrupt is enabled, so steering always waits for the first
+    // inference stream to finish before checkpointing.
+    assert!(checkpoint_requests.try_recv().is_err());
+    assert_eq!(server.requests().await.len(), 1);
+    first_completed.send(()).expect("finish original inference");
     let checkpoint = timeout(Duration::from_secs(10), checkpoint_requests.recv())
         .await?
         .expect("Core should checkpoint the accepted input");
@@ -369,11 +364,6 @@ async fn steered_input_checkpoint_controls_next_request(
     assert_eq!(requests.len(), 2);
     assert!(!String::from_utf8_lossy(&requests[0]).contains("steered input"));
     assert!(String::from_utf8_lossy(&requests[1]).contains("steered input"));
-    if let Some(first_completed) = first_completed {
-        first_completed
-            .send(())
-            .expect("release interrupted response");
-    }
     second_completed
         .send(())
         .expect("finish follow-up inference");
