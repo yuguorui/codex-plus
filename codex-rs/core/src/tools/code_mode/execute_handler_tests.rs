@@ -166,7 +166,7 @@ fn rejects_command_object_shaped_exec_input() {
 }
 
 #[test]
-fn code_mode_handler_accepts_only_custom_payloads() {
+fn code_mode_handler_accepts_custom_and_function_payloads() {
     let handler = CodeModeExecuteHandler::new(
         create_code_mode_tool("test".to_string()),
         Vec::new(),
@@ -176,7 +176,21 @@ fn code_mode_handler_accepts_only_custom_payloads() {
     assert!(handler.matches_kind(&ToolPayload::Custom {
         input: "return 1".to_string(),
     }));
-    assert!(!handler.matches_kind(&ToolPayload::Function {
-        arguments: "{}".to_string(),
+    assert!(handler.matches_kind(&ToolPayload::Function {
+        arguments: "{\"input\":\"return 1\"}".to_string(),
     }));
+}
+
+#[test]
+fn function_transport_extracts_raw_javascript() {
+    assert_eq!(
+        exec_input_from_function_arguments("{\"input\":\"text('ok')\"}").unwrap(),
+        "text('ok')"
+    );
+}
+
+#[test]
+fn function_transport_rejects_malformed_arguments() {
+    assert!(exec_input_from_function_arguments("{\"cmd\":\"ls\"}").is_err());
+    assert!(exec_input_from_function_arguments("not json").is_err());
 }
