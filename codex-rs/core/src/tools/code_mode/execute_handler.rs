@@ -291,6 +291,22 @@ impl CodeModeExecuteHandler {
                 )
                 .await
                 .map(boxed_tool_output),
+            ToolPayload::Function { arguments } if is_exec_tool_name(&tool_name) => {
+                match exec_input_from_function_arguments(&arguments) {
+                    Ok(input) => self
+                        .execute(
+                            session,
+                            step_context,
+                            call_id.to_string(),
+                            originating_call,
+                            input,
+                            &mut telemetry,
+                        )
+                        .await
+                        .map(boxed_tool_output),
+                    Err(err) => Err(err),
+                }
+            }
             _ => Err(FunctionCallError::RespondToModel(format!(
                 "{PUBLIC_TOOL_NAME} expects raw JavaScript source text"
             ))),
@@ -306,9 +322,30 @@ impl CodeModeExecuteHandler {
 
 impl CoreToolRuntime for CodeModeExecuteHandler {
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
-        matches!(payload, ToolPayload::Custom { .. })
+        matches!(
+            payload,
+            ToolPayload::Custom { .. } | ToolPayload::Function { .. }
+        )
     }
 }
+
+#[derive(serde::Deserialize)]
+struct ExecFunctionInput {
+    input: String,
+}
+
+/// Parse the function-backed `exec` transport used by providers that reject
+/// OpenAI custom tools. The payload is the JSON object the model sees in the
+/// function schema, never raw JavaScript.
+fn exec_input_from_function_arguments(arguments: &str) -> Result<String, FunctionCallError> {
+    let parsed: ExecFunctionInput = serde_json::from_str(arguments).map_err(|err| {
+        FunctionCallError::RespondToModel(format!(
+            "exec expects a JSON object with an `input` string: {err}"
+        ))
+    })?;
+    Ok(parsed.input)
+}
+
 fn is_command_shaped_exec_input(code: &str) -> bool {
     // Chat models sometimes emit a JSON command object instead of freeform JS. Parse the
     // document instead of matching a prefix so whitespace and `"command"` aliases are covered.
