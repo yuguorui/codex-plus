@@ -29,10 +29,12 @@ use codex_tools::TOOL_SEARCH_TOOL_NAME;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchEntry;
 use codex_tools::ToolSearchInfo;
+use codex_tools::ToolSearchTransport;
 use codex_tools::ToolSpec;
 use codex_tools::coalesce_loadable_tool_specs;
 use serde::Serialize;
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -82,8 +84,10 @@ impl ToolSearchHandlerCache {
     ) -> Arc<ToolSearchHandler> {
         let sources = registry
             .entries()
-            .filter(|tool| tool.exposure.is_deferred())
             .filter_map(|tool| {
+                if !tool.exposure.is_deferred() {
+                    return None;
+                }
                 if let Some(runtime) = tool.cached_runtime() {
                     Some(ToolSearchSource::Immutable(Arc::downgrade(runtime)))
                 } else {
@@ -162,9 +166,17 @@ impl ToolSearchHandler {
         fields(search_info_count = search_infos.len())
     )]
     pub(crate) fn new(
-        search_infos: Vec<ToolSearchInfo>,
+        mut search_infos: Vec<ToolSearchInfo>,
         source_listing: ToolSearchSourceListing,
     ) -> Self {
+        // BM25 resolves score ties by document id, so index the corpus in a
+        // stable name order to keep repeated searches reproducible.
+        search_infos.sort_by(|left, right| {
+            left.entry
+                .tool_names()
+                .next()
+                .cmp(&right.entry.tool_names().next())
+        });
         let search_source_infos = search_infos
             .iter()
             .filter_map(|search_info| search_info.source_info.clone())
@@ -235,9 +247,19 @@ impl ToolSearchHandler {
         } = invocation;
         let nested = matches!(source, ToolCallSource::CodeMode { .. });
 
-        let args = match payload {
-            ToolPayload::ToolSearch { arguments } => arguments,
-            ToolPayload::Function { arguments } if nested => super::parse_arguments(&arguments)?,
+        let (args, transport) = match payload {
+            ToolPayload::ToolSearch {
+                arguments,
+                transport,
+            } => (arguments, transport),
+            ToolPayload::Function { arguments } if nested => {
+                // Nested Code Mode searches always run client-side and their
+                // results return through the code-mode result channel.
+                (
+                    super::parse_arguments(&arguments)?,
+                    ToolSearchTransport::Native,
+                )
+            }
             _ => {
                 return Err(FunctionCallError::Fatal(format!(
                     "{TOOL_SEARCH_TOOL_NAME} handler received unsupported payload"
@@ -280,7 +302,21 @@ impl ToolSearchHandler {
             }))));
         }
 
-        let router = &step_context.tool_router;
+        let mut tools = self
+            .search_top_level(query, limit, &step_context.tool_router, &indirect_prefixes)
+            .await?;
+        indirect_prefixes.apply_search(&mut tools);
+
+        Ok(self.top_level_output(tools, transport))
+    }
+
+    async fn search_top_level(
+        &self,
+        query: &str,
+        limit: usize,
+        router: &ToolRouter,
+        indirect_prefixes: &IndirectNamespacePrefixes<'_>,
+    ) -> Result<Vec<LoadableToolSpec>, FunctionCallError> {
         let search_name = self.tool_name();
         let model_only = router.registered_tool(&search_name).is_some_and(|tool| {
             is_hidden_by_code_mode_only(router.tool_mode(), &search_name, tool.exposure)
@@ -289,22 +325,53 @@ impl ToolSearchHandler {
             .iter()
             .any(|spec| matches!(spec, ToolSpec::ToolSearch { .. }));
         let mut budget = AgentPluginSearchBudget::default();
-        let tools = self
-            .search(query, limit, |entry| {
-                // In Code Mode-only sessions, top-level search can be kept for model-only tools.
-                if model_only
-                    && !entry.tool_names().all(|name| {
-                        router
-                            .registered_tool(&name)
-                            .is_some_and(|tool| tool.exposure == ToolExposure::DeferredModelOnly)
+        self.search(query, limit, |entry| {
+            if model_only
+                && !entry.tool_names().all(|name| {
+                    router
+                        .registered_tool(&name)
+                        .is_some_and(|tool| tool.exposure == ToolExposure::DeferredModelOnly)
+                })
+            {
+                return None;
+            }
+            budget.select(entry, router, indirect_prefixes)
+        })
+        .await
+    }
+
+    /// Shapes a top-level search result for the transport that declared
+    /// `tool_search` to the model.
+    ///
+    /// Native transports pair a `tool_search_call` with a `tool_search_output`
+    /// item. Function-backed transports declared `tool_search` as a plain
+    /// function, so the model's history contains a `function_call` and the
+    /// result must travel as the matching `function_call_output` (the same
+    /// mapping the chat endpoint applies in
+    /// `codex-api/src/endpoint/chat.rs`).
+    fn top_level_output(
+        &self,
+        tools: Vec<LoadableToolSpec>,
+        transport: ToolSearchTransport,
+    ) -> Box<dyn crate::tools::context::ToolOutput> {
+        match transport {
+            ToolSearchTransport::Native => boxed_tool_output(ToolSearchOutput { tools }),
+            ToolSearchTransport::Function => {
+                let tools = tools
+                    .into_iter()
+                    .map(|tool| {
+                        serde_json::to_value(tool).unwrap_or_else(|error| {
+                            tracing::error!(
+                                error = %error,
+                                "failed to serialize tool_search result"
+                            );
+                            serde_json::json!({})
+                        })
                     })
-                {
-                    return None;
-                }
-                budget.select(entry, router, &indirect_prefixes)
-            })
-            .await?;
-        Ok(boxed_tool_output(ToolSearchOutput { tools }))
+                    .collect::<Vec<_>>();
+                boxed_tool_output(JsonToolOutput::new(serde_json::Value::Array(tools)))
+            }
+        }
     }
 }
 
@@ -420,7 +487,19 @@ impl ToolSearchHandler {
                 .ok_or_else(|| {
                     FunctionCallError::Fatal("tool search index task returned no index".into())
                 })?;
-            index.scorer.matches(&index.embedder.embed(query))
+            let mut matches = index.scorer.matches(&index.embedder.embed(query));
+            // `bm25::Scorer::matches` gathers candidates through a `HashSet`
+            // before sorting by score, so equally scored tools otherwise arrive in
+            // a nondeterministic order. The corpus is name-sorted, which makes the
+            // document id a stable tie-breaker for repeated identical queries.
+            matches.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            matches
         };
         Ok(matches
             .into_iter()
@@ -563,7 +642,112 @@ mod tests {
         assert_eq!(considered, 2);
         assert_eq!(
             results,
-            vec![handler.search_infos[1].entry.to_loadable_spec()]
+            vec![handler.search_infos[0].entry.to_loadable_spec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_queries_return_identical_results_in_name_order() {
+        let cache = ToolSearchHandlerCache::default();
+        let mut registry = ToolRegistry::default();
+        // Reverse registration order: the corpus order must come from names.
+        for name in [
+            "theta", "zeta", "eta", "epsilon", "delta", "gamma", "beta", "alpha",
+        ] {
+            let runtime: Arc<dyn CoreToolRuntime> = Arc::new(
+                McpHandler::new(tool_info("calendar", name, "Create events"))
+                    .expect("MCP tool should convert"),
+            );
+            registry.register_trusted_with_exposure(runtime, ToolExposure::Deferred);
+        }
+
+        let handler = cache.get_or_build(&registry, ToolSearchSourceListing::Include);
+        let first = handler
+            .search("Create events", 8, |entry| Some(entry.to_loadable_spec()))
+            .await
+            .expect("first search should succeed");
+        let second = handler
+            .search("Create events", 8, |entry| Some(entry.to_loadable_spec()))
+            .await
+            .expect("second search should succeed");
+        assert_eq!(first, second, "identical queries must be idempotent");
+        assert_eq!(
+            loadable_names(&first),
+            vec![
+                "alpha", "beta", "delta", "epsilon", "eta", "gamma", "theta", "zeta"
+            ],
+            "score ties must break by tool name"
+        );
+    }
+
+    fn loadable_names(specs: &[LoadableToolSpec]) -> Vec<&str> {
+        specs
+            .iter()
+            .flat_map(|spec| match spec {
+                LoadableToolSpec::Function(tool) => vec![tool.name.as_str()],
+                LoadableToolSpec::Namespace(namespace) => namespace
+                    .tools
+                    .iter()
+                    .map(|tool| match tool {
+                        ResponsesApiNamespaceTool::Function(tool) => tool.name.as_str(),
+                        ResponsesApiNamespaceTool::Custom(tool) => tool.name.as_str(),
+                    })
+                    .collect::<Vec<_>>(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn top_level_output_pairs_with_the_transport_that_declared_tool_search() {
+        use codex_protocol::models::ResponseInputItem;
+        use codex_protocol::models::SearchToolCallParams;
+
+        let cache = ToolSearchHandlerCache::default();
+        let runtime: Arc<dyn CoreToolRuntime> = Arc::new(
+            McpHandler::new(tool_info("calendar", "create_event", "Create events"))
+                .expect("MCP tool should convert"),
+        );
+        let mut registry = ToolRegistry::default();
+        registry.register_trusted_with_exposure(runtime, ToolExposure::Deferred);
+        let handler = cache.get_or_build(&registry, ToolSearchSourceListing::Include);
+        let tools = handler
+            .search(
+                "Create events",
+                /*limit*/ 1,
+                |entry| Some(entry.to_loadable_spec()),
+            )
+            .await
+            .expect("search should succeed");
+        assert!(!tools.is_empty());
+        let payload = ToolPayload::ToolSearch {
+            arguments: SearchToolCallParams {
+                query: "calendar".to_string(),
+                limit: None,
+            },
+            transport: ToolSearchTransport::Native,
+        };
+
+        let native_item = handler
+            .top_level_output(tools.clone(), ToolSearchTransport::Native)
+            .to_response_item("call-1", &payload);
+        assert!(
+            matches!(native_item, ResponseInputItem::ToolSearchOutput { .. }),
+            "native transport keeps tool_search_output, got {native_item:?}"
+        );
+
+        let shim_item = handler
+            .top_level_output(tools, ToolSearchTransport::Function)
+            .to_response_item("call-1", &payload);
+        let ResponseInputItem::FunctionCallOutput { call_id, output } = shim_item else {
+            panic!("function transport should pair a function_call_output")
+        };
+        assert_eq!(call_id, "call-1");
+        let payload_text = serde_json::to_value(&output)
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            payload_text.contains("create_event"),
+            "function output should carry the discovered tool specs: {payload_text}"
         );
     }
 
@@ -611,10 +795,11 @@ mod tests {
         let refreshed = cache.get_or_build(&refreshed_registry, ToolSearchSourceListing::Include);
         assert!(!Arc::ptr_eq(&first, &refreshed));
         assert!(
-            refreshed.search_infos[1]
-                .entry
-                .search_text
-                .contains("refreshed")
+            refreshed
+                .search_infos
+                .iter()
+                .any(|info| info.entry.search_text.contains("refreshed")),
+            "refreshed dynamic metadata must reach the rebuilt handler"
         );
     }
 
@@ -659,10 +844,18 @@ mod tests {
                 .expect("dynamic handler should return search info")
         }));
         let handler = ToolSearchHandler::new(search_infos, ToolSearchSourceListing::Include);
+        let find = |name: &str| {
+            handler
+                .search_infos
+                .iter()
+                .map(|info| &info.entry)
+                .find(|entry| entry.tool_names().any(|tool| tool.name == name))
+                .expect("search entry should exist")
+        };
         let results = [
-            &handler.search_infos[0].entry,
-            &handler.search_infos[2].entry,
-            &handler.search_infos[1].entry,
+            find("create_event"),
+            find("automation_update"),
+            find("list_events"),
         ];
 
         let tools = coalesce_loadable_tool_specs(
