@@ -118,6 +118,7 @@ rmcp = { workspace = true, default-features = false, features = [
     "server",
 ] }
 schemars = { workspace = true }
+jsonschema = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 os_info = { workspace = true }

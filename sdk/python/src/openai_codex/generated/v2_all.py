@@ -7738,7 +7738,7 @@ class TurnSteerCancelParams(BaseModel):
         str,
         Field(
             alias="expectedTurnId",
-            description="Required active turn id precondition. The request fails when it does not match the currently active turn.",
+            description="Active turn id precondition. When it does not match the currently active regular turn (or no turn is active), cancellation is a no-op and returns an empty list.",
         ),
     ]
     thread_id: Annotated[str, Field(alias="threadId")]

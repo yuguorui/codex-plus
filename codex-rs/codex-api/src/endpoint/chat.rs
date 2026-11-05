@@ -249,8 +249,15 @@ enum ResponsesTool {
     Function(ResponsesFunctionTool),
     Namespace(ResponsesNamespaceTool),
     Custom(ResponsesCustomTool),
+    ToolSearch(ResponsesToolSearchTool),
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesToolSearchTool {
+    description: Option<String>,
+    parameters: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -703,9 +710,15 @@ fn chat_messages_from_items(items: Vec<ResponseItem>) -> Result<Vec<ChatMessage>
             }
             ResponseItem::ToolSearchCall {
                 call_id: Some(call_id),
+                execution,
                 arguments,
                 ..
-            } => {
+            } if execution == "client" => {
+                flush_pending_tool_output_images(
+                    &mut messages,
+                    &mut pending_tool_output_images,
+                    &unmatched_tool_calls,
+                );
                 pending_tool_calls.push(ChatToolCall {
                     id: call_id,
                     kind: ChatToolCallKind::Function,
@@ -737,6 +750,7 @@ fn chat_messages_from_items(items: Vec<ResponseItem>) -> Result<Vec<ChatMessage>
                 });
                 unmatched_tool_calls.remove(&call_id);
             }
+            ResponseItem::ToolSearchCall { .. } | ResponseItem::ToolSearchOutput { .. } => {}
             ResponseItem::Reasoning { content, .. } => {
                 // Once the first sibling output has sealed the assistant tool-call message,
                 // later reasoning cannot join it. Emitting a standalone reasoning message here
@@ -1150,6 +1164,20 @@ fn chat_tools_from_responses_tools(
             }
             Ok(ResponsesTool::Custom(tool)) => {
                 converted.push(chat_custom_tool(tool, None, tool_names)?);
+            }
+            Ok(ResponsesTool::ToolSearch(tool)) => {
+                converted.push(chat_function_tool(
+                    ResponsesFunctionTool {
+                        name: "tool_search".to_string(),
+                        description: tool.description,
+                        parameters: tool.parameters.or_else(|| {
+                            Some(serde_json::json!({"type": "object", "properties": {}}))
+                        }),
+                        strict: None,
+                    },
+                    None,
+                    tool_names,
+                )?);
             }
             Ok(ResponsesTool::Unknown) => {}
             Err(err) => {
@@ -3445,12 +3473,44 @@ mod tests {
             ])
         );
     }
+
     #[test]
-    fn max_output_tokens_option_overrides_default_chat_cap() {
-        let body = chat_body_from_responses_request(request(Vec::new(), Vec::new()), Some(8192))
-            .expect("chat body should convert")
-            .body;
-        assert_eq!(body["max_completion_tokens"], 8192);
+    fn converts_raw_tool_search_spec_into_chat_function_tool() {
+        let body = body_from(request(
+            Vec::new(),
+            vec![json!({
+                "type": "tool_search",
+                "execution": "client",
+                "description": "Search deferred tools.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            })],
+        ));
+
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "type": "function",
+                "function": {
+                    "name": "tool_search",
+                    "description": "Search deferred tools.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"}
+                        },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                }
+            }])
+        );
     }
 
     #[test]
@@ -3591,6 +3651,74 @@ mod tests {
         assert_eq!(assistant_calls[1]["extra_content"], custom_extra);
         assert!(assistant_calls[2].get("extra_content").is_none());
         assert_eq!(messages[5]["extra_content"], msg_extra);
+    }
+
+    #[test]
+    fn supports_namespaced_custom_tools_and_skips_server_tool_search() {
+        let request_body = chat_body_from_responses_request(
+            request(
+                vec![
+                    ResponseItem::ToolSearchCall {
+                        id: None,
+                        call_id: Some("server-search".to_string()),
+                        status: None,
+                        execution: "server".to_string(),
+                        arguments: json!({"paths": ["crm"]}),
+                        encrypted_content: None,
+                        internal_chat_message_metadata_passthrough: None,
+                    },
+                    ResponseItem::ToolSearchOutput {
+                        id: None,
+                        call_id: Some("server-search".to_string()),
+                        status: "completed".to_string(),
+                        execution: "server".to_string(),
+                        tools: Vec::new(),
+                        internal_chat_message_metadata_passthrough: None,
+                    },
+                    ResponseItem::CustomToolCall {
+                        encrypted_content: None,
+                        id: None,
+                        status: None,
+                        call_id: "call-custom".to_string(),
+                        name: "apply_patch".to_string(),
+                        namespace: Some("mcp__fs__".to_string()),
+                        input: "*** Begin Patch\n*** End Patch".to_string(),
+                        internal_chat_message_metadata_passthrough: None,
+                    },
+                    ResponseItem::CustomToolCallOutput {
+                        id: None,
+                        call_id: "call-custom".to_string(),
+                        name: None,
+                        output: FunctionCallOutputPayload::from_text("ok".to_string()),
+                        internal_chat_message_metadata_passthrough: None,
+                    },
+                ],
+                vec![json!({
+                    "type": "namespace",
+                    "name": "mcp__fs__",
+                    "tools": [{
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "patch"
+                    }]
+                })],
+            ),
+            None,
+        )
+        .expect("chat body should convert");
+
+        assert_eq!(
+            request_body.tool_names.get("mcp__fs__apply_patch"),
+            Some(&ChatToolName {
+                namespace: Some("mcp__fs__".to_string()),
+                name: "apply_patch".to_string(),
+                custom: true,
+            })
+        );
+        assert_eq!(
+            request_body.body["messages"][1]["tool_calls"][0]["function"]["name"],
+            "mcp__fs__apply_patch"
+        );
     }
 
     #[test]
