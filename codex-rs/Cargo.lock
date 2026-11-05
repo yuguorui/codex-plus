@@ -3218,6 +3218,7 @@ dependencies = [
  "image",
  "indexmap 2.14.0",
  "insta",
+ "jsonschema",
  "libc",
  "maplit",
  "once_cell",

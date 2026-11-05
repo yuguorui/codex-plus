@@ -37,6 +37,7 @@ use crate::tools::handlers::RequestUserInputHandler;
 use crate::tools::handlers::SendMessageToUserAsyncHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
+use crate::tools::handlers::ToolCallHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
@@ -111,6 +112,7 @@ use codex_protocol::openai_models::ToolMode;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::IndirectNamespacePrefixes;
 use codex_tools::ResponsesApiNamespaceTool;
+use codex_tools::TOOL_CALL_TOOL_NAME;
 use codex_tools::TOOL_SEARCH_TOOL_NAME;
 use codex_tools::ToolEnvironmentMode;
 use codex_tools::ToolExecutor;
@@ -225,6 +227,7 @@ pub(crate) fn build_tool_router(
             ToolMode::Direct,
             BTreeMap::new(),
             /*exec_definitions*/ None,
+            /*needs_model_search*/ false,
         );
     }
     // Don't replace a client search function just to defer tools we can expose directly.
@@ -604,10 +607,13 @@ pub(crate) fn finalize_tool_router(
     });
     let is_request_or_resource_tool = |tool: &RegisteredTool| {
         let name = tool.runtime.tool_name();
-        let namespace = crate::tools::handlers::request_tool_namespace(&name.name)
-            .or_else(|| mcp_resource_tool_namespace(&name.name));
+        if let Some(namespace) = crate::tools::handlers::request_tool_namespace(&name.name) {
+            return tool.is_trusted && name.namespace.as_deref() == Some(namespace);
+        }
         tool.is_trusted
-            && namespace.is_some_and(|namespace| name.namespace.as_deref() == Some(namespace))
+            && mcp_resource_tool_namespace(&name.name).is_some_and(|namespace| {
+                name.namespace.as_deref() == Some(namespace) || name.is_default_namespace()
+            })
     };
     let search_exposure = if tool_search_enabled(model_info, &registry)
         && registry.entries().any(|tool| {
@@ -679,6 +685,24 @@ pub(crate) fn finalize_tool_router(
         }
     }
 
+    // Async messaging can still need top-level discovery when exec has its own search.
+    let needs_model_search = model_info.deferred_message_user_tools
+        && tool_mode == ToolMode::CodeModeOnly
+        && [
+            REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
+            SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME,
+        ]
+        .into_iter()
+        .any(|name| {
+            registry
+                .registered_tool(&ToolName::namespaced(MESSAGE_USER_NAMESPACE, name))
+                .is_some_and(|tool| {
+                    tool.is_trusted
+                        && tool.exposure == ToolExposure::DeferredModelOnly
+                        && tool.runtime.search_info().is_some()
+                })
+        });
+
     registry.apply_functions_namespace_function_prefixes(
         model_messages.functions_namespace_functions_description_prefixes(),
     );
@@ -689,6 +713,26 @@ pub(crate) fn finalize_tool_router(
             &mut registry,
             tool_search_handler_cache,
             exposure,
+        );
+    }
+
+    let top_level_tool_search_visible = search_exposure.is_some_and(|exposure| {
+        (exposure.is_direct()
+            && !is_hidden_by_code_mode_only(tool_mode, &tool_search_name, exposure))
+            || needs_model_search
+    });
+    if top_level_tool_search_visible
+        && !turn_context.provider.info().supports_native_tool_search()
+        && registry
+            .registered_tool(&ToolName::plain(TOOL_CALL_TOOL_NAME))
+            .is_none()
+    {
+        // Function-backed tool_search transport: pair `tool_search` with a fixed
+        // `tool_call` proxy so discovered deferred tools can be validated locally
+        // and dispatched without mutating the top-level `tools` list.
+        registry.register_trusted_with_exposure(
+            Arc::new(ToolCallHandler),
+            ToolExposure::DirectModelOnly,
         );
     }
 
@@ -705,9 +749,11 @@ pub(crate) fn finalize_tool_router(
         tool_mode,
         code_mode_tool_names,
         exec_definitions,
+        needs_model_search,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_tool_router(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
@@ -716,6 +762,7 @@ fn assemble_tool_router(
     tool_mode: ToolMode,
     code_mode_tool_names: BTreeMap<String, ToolName>,
     exec_definitions: Option<Arc<codex_code_mode::ExecDefinitions>>,
+    needs_model_search: bool,
 ) -> CodexResult<ToolRouter> {
     let include_tool_namespaces_info = turn_context
         .config
@@ -793,6 +840,7 @@ fn assemble_tool_router(
                 &registry,
                 &code_mode_tool_names,
                 hosted_specs,
+                needs_model_search,
             ),
             required_child_management_tool_names(turn_context, model_info),
         )
@@ -913,38 +961,28 @@ fn build_model_visible_specs(
     registry: &ToolRegistry,
     code_mode_tool_names: &BTreeMap<String, ToolName>,
     hosted_specs: Vec<ToolSpec>,
+    needs_model_search: bool,
 ) -> Vec<ToolSpec> {
     let mut specs = Vec::new();
-    // Async messaging can still need top-level discovery when exec has its own search.
-    let needs_model_search = model_info.deferred_message_user_tools
-        && effective_tool_mode(turn_context, model_info) == ToolMode::CodeModeOnly
-        && [
-            REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
-            SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME,
-        ]
-        .into_iter()
-        .any(|name| {
-            registry
-                .registered_tool(&ToolName::namespaced(MESSAGE_USER_NAMESPACE, name))
-                .is_some_and(|tool| {
-                    tool.is_trusted
-                        && tool.exposure == ToolExposure::DeferredModelOnly
-                        && tool.runtime.search_info().is_some()
-                })
-        });
     for tool in registry.entries() {
         let tool_name = tool.runtime.tool_name();
         let is_required_model_search = needs_model_search
-            && tool_name == ToolName::plain(TOOL_SEARCH_TOOL_NAME)
             && tool.exposure.is_direct()
-            && matches!(tool.spec().as_ref(), ToolSpec::ToolSearch { .. });
+            && ((tool_name == ToolName::plain(TOOL_SEARCH_TOOL_NAME)
+                && matches!(tool.spec().as_ref(), ToolSpec::ToolSearch { .. }))
+                || (tool_name == ToolName::plain(TOOL_CALL_TOOL_NAME)
+                    && !turn_context.provider.info().supports_native_tool_search()));
         let directly_visible = is_directly_visible(turn_context, model_info, tool);
         if !directly_visible && !is_required_model_search {
             continue;
         }
         let mut spec = Arc::unwrap_or_clone(tool.spec());
         if !directly_visible && let ToolSpec::ToolSearch { description, .. } = &mut spec {
-            *description = "Search for deferred tools that are callable directly by the model. Use `exec` to discover tools available in Code Mode, including MCP tools.".to_string();
+            *description = if turn_context.provider.info().supports_native_tool_search() {
+                "Search for deferred tools that are callable directly by the model. Use `exec` to discover tools available in Code Mode, including MCP tools.".to_string()
+            } else {
+                "Search for deferred tools callable via `tool_call`. Use `exec` to discover tools available in Code Mode, including MCP tools.".to_string()
+            };
         }
         specs.push(spec_for_model_request(
             turn_context,
@@ -1658,7 +1696,13 @@ fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         ];
         for handler in handlers {
             let exposure = match namespace {
-                McpResourceToolNamespace::Functions => ToolExposure::Direct,
+                McpResourceToolNamespace::Functions => {
+                    if context.can_defer_tools {
+                        context.exposure_when_discoverable(registry, &handler.tool_name())
+                    } else {
+                        ToolExposure::Direct
+                    }
+                }
                 McpResourceToolNamespace::McpUtils => {
                     context.exposure_when_discoverable(registry, &handler.tool_name())
                 }
