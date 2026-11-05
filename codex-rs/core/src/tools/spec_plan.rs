@@ -225,6 +225,7 @@ pub(crate) fn build_tool_router(
             ToolMode::Direct,
             BTreeMap::new(),
             /*exec_definitions*/ None,
+            /*needs_model_search*/ false,
         );
     }
     // Don't replace a client search function just to defer tools we can expose directly.
@@ -604,10 +605,13 @@ pub(crate) fn finalize_tool_router(
     });
     let is_request_or_resource_tool = |tool: &RegisteredTool| {
         let name = tool.runtime.tool_name();
-        let namespace = crate::tools::handlers::request_tool_namespace(&name.name)
-            .or_else(|| mcp_resource_tool_namespace(&name.name));
+        if let Some(namespace) = crate::tools::handlers::request_tool_namespace(&name.name) {
+            return tool.is_trusted && name.namespace.as_deref() == Some(namespace);
+        }
         tool.is_trusted
-            && namespace.is_some_and(|namespace| name.namespace.as_deref() == Some(namespace))
+            && mcp_resource_tool_namespace(&name.name).is_some_and(|namespace| {
+                name.namespace.as_deref() == Some(namespace) || name.is_default_namespace()
+            })
     };
     let search_exposure = if tool_search_enabled(model_info, &registry)
         && registry.entries().any(|tool| {
@@ -679,6 +683,26 @@ pub(crate) fn finalize_tool_router(
         }
     }
 
+    // Async messaging can still need top-level discovery when exec has its own search.
+    // Compute before activated tool_search upgrades so activating all deferred
+    // model-only tools keeps top-level tool_search declared and preserves prompt cache.
+    let needs_model_search = model_info.deferred_message_user_tools
+        && tool_mode == ToolMode::CodeModeOnly
+        && [
+            REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
+            SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME,
+        ]
+        .into_iter()
+        .any(|name| {
+            registry
+                .registered_tool(&ToolName::namespaced(MESSAGE_USER_NAMESPACE, name))
+                .is_some_and(|tool| {
+                    tool.is_trusted
+                        && tool.exposure == ToolExposure::DeferredModelOnly
+                        && tool.runtime.search_info().is_some()
+                })
+        });
+
     registry.apply_functions_namespace_function_prefixes(
         model_messages.functions_namespace_functions_description_prefixes(),
     );
@@ -690,6 +714,15 @@ pub(crate) fn finalize_tool_router(
             tool_search_handler_cache,
             exposure,
         );
+    }
+
+    if !turn_context.provider.info().supports_native_tool_search() {
+        // Function-backed tool_search transport: the provider never loads the
+        // discovered tools server-side, so re-declare them on this request.
+        // Run after `search_exposure` and `needs_model_search` so activating
+        // all deferred tools keeps `tool_search` declared and preserves the
+        // prompt cache.
+        apply_activated_tool_search_upgrades(&mut registry, tool_search_handler_cache);
     }
 
     let indirect_prefixes = registry
@@ -705,9 +738,11 @@ pub(crate) fn finalize_tool_router(
         tool_mode,
         code_mode_tool_names,
         exec_definitions,
+        needs_model_search,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_tool_router(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
@@ -716,6 +751,7 @@ fn assemble_tool_router(
     tool_mode: ToolMode,
     code_mode_tool_names: BTreeMap<String, ToolName>,
     exec_definitions: Option<Arc<codex_code_mode::ExecDefinitions>>,
+    needs_model_search: bool,
 ) -> CodexResult<ToolRouter> {
     let include_tool_namespaces_info = turn_context
         .config
@@ -793,6 +829,7 @@ fn assemble_tool_router(
                 &registry,
                 &code_mode_tool_names,
                 hosted_specs,
+                needs_model_search,
             ),
             required_child_management_tool_names(turn_context, model_info),
         )
@@ -906,6 +943,40 @@ fn enforce_strict_3p_tools(
     }
 }
 
+/// Upgrades tools that a top-level `tool_search` call already surfaced from
+/// deferred exposure to direct wire declaration.
+///
+/// Native Responses providers load `tool_search_output` tools server-side.
+/// Gateways without that support only let the model call tools declared in the
+/// request's tool list, so the client re-declares every activated tool.
+fn apply_activated_tool_search_upgrades(
+    registry: &mut ToolRegistry,
+    tool_search_handler_cache: &ToolSearchHandlerCache,
+) {
+    let activated = tool_search_handler_cache.activated_deferred_tools();
+    if activated.is_empty() {
+        return;
+    }
+    for tool in registry.entries_mut() {
+        if !tool.exposure.is_deferred() {
+            continue;
+        }
+        let tool_name = tool.runtime.tool_name().with_default_namespace();
+        if !activated.contains(&tool_name) {
+            continue;
+        }
+        tool.exposure = match tool.exposure {
+            ToolExposure::Deferred => ToolExposure::Direct,
+            ToolExposure::DeferredModelOnly => ToolExposure::DirectModelOnly,
+            exposure => exposure,
+        };
+        tracing::debug!(
+            tool_name = %tool_name,
+            "Re-declaring tool_search-discovered tool for function-backed transport"
+        );
+    }
+}
+
 #[instrument(level = "trace", skip_all)]
 fn build_model_visible_specs(
     turn_context: &TurnContext,
@@ -913,25 +984,9 @@ fn build_model_visible_specs(
     registry: &ToolRegistry,
     code_mode_tool_names: &BTreeMap<String, ToolName>,
     hosted_specs: Vec<ToolSpec>,
+    needs_model_search: bool,
 ) -> Vec<ToolSpec> {
     let mut specs = Vec::new();
-    // Async messaging can still need top-level discovery when exec has its own search.
-    let needs_model_search = model_info.deferred_message_user_tools
-        && effective_tool_mode(turn_context, model_info) == ToolMode::CodeModeOnly
-        && [
-            REQUEST_USER_INPUT_ASYNC_TOOL_NAME,
-            SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME,
-        ]
-        .into_iter()
-        .any(|name| {
-            registry
-                .registered_tool(&ToolName::namespaced(MESSAGE_USER_NAMESPACE, name))
-                .is_some_and(|tool| {
-                    tool.is_trusted
-                        && tool.exposure == ToolExposure::DeferredModelOnly
-                        && tool.runtime.search_info().is_some()
-                })
-        });
     for tool in registry.entries() {
         let tool_name = tool.runtime.tool_name();
         let is_required_model_search = needs_model_search
@@ -1658,7 +1713,13 @@ fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         ];
         for handler in handlers {
             let exposure = match namespace {
-                McpResourceToolNamespace::Functions => ToolExposure::Direct,
+                McpResourceToolNamespace::Functions => {
+                    if context.can_defer_tools {
+                        context.exposure_when_discoverable(registry, &handler.tool_name())
+                    } else {
+                        ToolExposure::Direct
+                    }
+                }
                 McpResourceToolNamespace::McpUtils => {
                     context.exposure_when_discoverable(registry, &handler.tool_name())
                 }

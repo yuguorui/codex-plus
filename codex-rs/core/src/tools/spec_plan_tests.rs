@@ -12,6 +12,7 @@ use codex_model_provider_info::AMAZON_BEDROCK_GPT_5_5_MODEL_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_GPT_5_6_LUNA_MODEL_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_GPT_5_6_SOL_MODEL_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
+use codex_model_provider_info::ModelProviderCapabilities;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
@@ -227,6 +228,15 @@ fn plan_with_model(
     model_info: &ModelInfo,
     inputs: ToolPlanInputs,
 ) -> ToolRouter {
+    plan_with_model_and_cache(turn, model_info, inputs, &ToolSearchHandlerCache::default())
+}
+
+fn plan_with_model_and_cache(
+    turn: &TurnContext,
+    model_info: &ModelInfo,
+    inputs: ToolPlanInputs,
+    tool_search_handler_cache: &ToolSearchHandlerCache,
+) -> ToolRouter {
     let mcp = codex_mcp::McpBinding::empty(mcp_config_for_test(&turn.config));
     let mut registry = build_core_tool_registry(
         turn,
@@ -249,7 +259,7 @@ fn plan_with_model(
         model_info,
         registry,
         hosted_specs,
-        &Default::default(),
+        tool_search_handler_cache,
     )
 }
 
@@ -1690,6 +1700,333 @@ async fn catalog_miss_discovers_deferred_client_tools_without_mcp() {
 }
 
 #[tokio::test]
+async fn activated_tool_search_tools_are_redeclared_for_function_backed_providers() {
+    let searchable_mcp = || ToolPlanInputs {
+        tool_runtimes: vec![mcp_runtime(
+            "searchable",
+            "mcp__searchable",
+            "lookup",
+            ToolExposure::Deferred,
+        )],
+        ..ToolPlanInputs::default()
+    };
+    let cache = ToolSearchHandlerCache::default();
+
+    let (_session, mut turn) = make_session_and_context().await;
+    update_turn_settings_for_test(&mut turn, |settings| {
+        Arc::make_mut(&mut settings.model_info).supports_search_tool = true;
+    });
+    let provider_info = ModelProviderInfo {
+        name: "Function Search Gateway".to_string(),
+        capabilities: Some(ModelProviderCapabilities {
+            supports_native_tool_search: Some(false),
+            ..Default::default()
+        }),
+        ..ModelProviderInfo::default()
+    };
+    update_config(&mut turn, |config| {
+        config.model_provider_id = "function-search".to_string();
+        config.model_provider = provider_info.clone();
+    });
+    turn.provider = create_model_provider(provider_info, turn.auth_manager.clone());
+
+    let before = ToolPlanProbe::from_router(plan_with_model_and_cache(
+        &turn,
+        turn.model_info(),
+        searchable_mcp(),
+        &cache,
+    ));
+    before.assert_visible_contains(&["tool_search"]);
+    before.assert_visible_lacks(&["mcp__searchable"]);
+
+    cache.activate_tools([ToolName::namespaced("mcp__searchable", "lookup")]);
+    let after = ToolPlanProbe::from_router(plan_with_model_and_cache(
+        &turn,
+        turn.model_info(),
+        searchable_mcp(),
+        &cache,
+    ));
+    after.assert_visible_contains(&["tool_search"]);
+    after.assert_visible_contains(&["mcp__searchable"]);
+    let upgraded = after
+        .exposures
+        .iter()
+        .find(|(name, _)| name.contains("lookup"))
+        .expect("lookup tool stays registered");
+    assert_eq!(*upgraded.1, ToolExposure::Direct);
+
+    // Chat and Anthropic wires lack native Responses `tool_search`, so they
+    // automatically re-declare activated tools without extra provider config.
+    for (id, wire_api) in [
+        ("chat-search", codex_model_provider_info::WireApi::Chat),
+        (
+            "anthropic-search",
+            codex_model_provider_info::WireApi::Anthropic,
+        ),
+    ] {
+        let (_wire_session, mut wire_turn) = make_session_and_context().await;
+        update_turn_settings_for_test(&mut wire_turn, |settings| {
+            Arc::make_mut(&mut settings.model_info).supports_search_tool = true;
+        });
+        let wire_provider = ModelProviderInfo {
+            name: id.to_string(),
+            wire_api,
+            ..ModelProviderInfo::default()
+        };
+        update_config(&mut wire_turn, |config| {
+            config.model_provider_id = id.to_string();
+            config.model_provider = wire_provider.clone();
+        });
+        wire_turn.provider = create_model_provider(wire_provider, wire_turn.auth_manager.clone());
+
+        let wire_plan = ToolPlanProbe::from_router(plan_with_model_and_cache(
+            &wire_turn,
+            wire_turn.model_info(),
+            searchable_mcp(),
+            &cache,
+        ));
+        wire_plan.assert_visible_contains(&["tool_search", "mcp__searchable"]);
+        let upgraded = wire_plan
+            .exposures
+            .iter()
+            .find(|(name, _)| name.contains("lookup"))
+            .expect("lookup tool stays registered");
+        assert_eq!(*upgraded.1, ToolExposure::Direct);
+    }
+
+    // Native providers load discovered tools server-side, so the same
+    // activation bookkeeping must not re-declare anything.
+    let (_native_session, mut native_turn) = make_session_and_context().await;
+    update_turn_settings_for_test(&mut native_turn, |settings| {
+        Arc::make_mut(&mut settings.model_info).supports_search_tool = true;
+    });
+    let native = ToolPlanProbe::from_router(plan_with_model_and_cache(
+        &native_turn,
+        native_turn.model_info(),
+        searchable_mcp(),
+        &cache,
+    ));
+    native.assert_visible_contains(&["tool_search"]);
+    native.assert_visible_lacks(&["mcp__searchable"]);
+    let still_deferred = native
+        .exposures
+        .iter()
+        .find(|(name, _)| name.contains("lookup"))
+        .expect("lookup tool stays registered");
+    assert_eq!(*still_deferred.1, ToolExposure::Deferred);
+}
+
+#[tokio::test]
+async fn recovered_compaction_checkpoint_redeclares_tools_for_function_backed_providers() {
+    let compacted = codex_history::RolloutItem::Compacted(Box::new(codex_history::CompactedItem {
+        message: "summary".to_string(),
+        replacement_history: Some(Vec::new()),
+        guardian_history: None,
+        retained_context: None,
+        mcp_resource_origins: None,
+        window_number: Some(2),
+        first_window_id: None,
+        previous_window_id: None,
+        window_id: None,
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: Some(codex_history::CompactionResumeMetadata {
+            next_item_ordinal: None,
+            rejected_audio_file_ids: Default::default(),
+            spawn_environment_grant: None,
+            dynamic_tools: None,
+            observation_clock_floor_ms: None,
+            multi_agent_version: None,
+            last_started_turn_id: None,
+            turn_attribution: None,
+            previous_turn_settings: None,
+            tool_search_activated_tools: [ToolName::namespaced("mcp__searchable", "lookup")]
+                .into_iter()
+                .collect(),
+        }),
+    }));
+    let cache = ToolSearchHandlerCache::default();
+    cache.recover_activations([compacted].iter());
+
+    let (_session, mut turn) = make_session_and_context().await;
+    update_turn_settings_for_test(&mut turn, |settings| {
+        Arc::make_mut(&mut settings.model_info).supports_search_tool = true;
+    });
+    let provider_info = ModelProviderInfo {
+        name: "Function Search Gateway".to_string(),
+        capabilities: Some(ModelProviderCapabilities {
+            supports_native_tool_search: Some(false),
+            ..Default::default()
+        }),
+        ..ModelProviderInfo::default()
+    };
+    update_config(&mut turn, |config| {
+        config.model_provider_id = "function-search".to_string();
+        config.model_provider = provider_info.clone();
+    });
+    turn.provider = create_model_provider(provider_info, turn.auth_manager.clone());
+
+    let plan = ToolPlanProbe::from_router(plan_with_model_and_cache(
+        &turn,
+        turn.model_info(),
+        ToolPlanInputs {
+            tool_runtimes: vec![mcp_runtime(
+                "searchable",
+                "mcp__searchable",
+                "lookup",
+                ToolExposure::Deferred,
+            )],
+            ..ToolPlanInputs::default()
+        },
+        &cache,
+    ));
+    plan.assert_visible_contains(&["tool_search", "mcp__searchable"]);
+    let upgraded = plan
+        .exposures
+        .iter()
+        .find(|(name, _)| name.contains("lookup"))
+        .expect("lookup tool stays registered");
+    assert_eq!(*upgraded.1, ToolExposure::Direct);
+}
+
+#[tokio::test]
+async fn activating_all_deferred_tools_keeps_tool_search_declared() {
+    let searchable_mcp = || ToolPlanInputs {
+        tool_runtimes: vec![mcp_runtime(
+            "searchable",
+            "mcp__searchable",
+            "lookup",
+            ToolExposure::Deferred,
+        )],
+        ..ToolPlanInputs::default()
+    };
+    let cache = ToolSearchHandlerCache::default();
+
+    let (_session, mut turn) = make_session_and_context().await;
+    update_turn_settings_for_test(&mut turn, |settings| {
+        Arc::make_mut(&mut settings.model_info).supports_search_tool = true;
+    });
+    let provider_info = ModelProviderInfo {
+        name: "Function Search Gateway".to_string(),
+        capabilities: Some(ModelProviderCapabilities {
+            supports_native_tool_search: Some(false),
+            ..Default::default()
+        }),
+        ..ModelProviderInfo::default()
+    };
+    update_config(&mut turn, |config| {
+        config.model_provider_id = "function-search".to_string();
+        config.model_provider = provider_info.clone();
+    });
+    turn.provider = create_model_provider(provider_info, turn.auth_manager.clone());
+
+    let before_router =
+        plan_with_model_and_cache(&turn, turn.model_info(), searchable_mcp(), &cache);
+    let all_deferred = before_router
+        .deferred_tools()
+        .map(|tool| tool.runtime.tool_name())
+        .collect::<Vec<_>>();
+    assert!(
+        all_deferred.contains(&ToolName::namespaced("mcp__searchable", "lookup")),
+        "expected deferred MCP tool in initial router, got {all_deferred:?}"
+    );
+
+    cache.activate_tools(all_deferred);
+    let after_router =
+        plan_with_model_and_cache(&turn, turn.model_info(), searchable_mcp(), &cache);
+    assert_eq!(
+        after_router.deferred_tools().count(),
+        0,
+        "every originally deferred tool should be upgraded to direct exposure"
+    );
+    assert!(
+        after_router
+            .registered_tool(&ToolName::plain("tool_search"))
+            .is_some(),
+        "tool_search must stay registered after all deferred tools are activated"
+    );
+    let after_plan = ToolPlanProbe::from_router(after_router);
+    after_plan.assert_visible_contains(&["tool_search", "mcp__searchable"]);
+}
+
+#[tokio::test]
+async fn code_mode_only_keeps_tool_search_declared_after_activating_all_deferred_model_only_tools()
+{
+    let cache = ToolSearchHandlerCache::default();
+
+    let (_session, mut turn) = make_session_and_context().await;
+    set_features(
+        &mut turn,
+        &[
+            Feature::CodeMode,
+            Feature::CodeModeOnly,
+            Feature::DeferAsyncUserMessaging,
+            Feature::SendMessageToUserAsync,
+        ],
+    );
+    update_turn_settings_for_test(&mut turn, |settings| {
+        let model_info = Arc::make_mut(&mut settings.model_info);
+        model_info.supports_search_tool = true;
+        model_info.deferred_message_user_tools = true;
+        if !model_info
+            .experimental_supported_tools
+            .iter()
+            .any(|tool| tool == "request_user_input_async")
+        {
+            model_info
+                .experimental_supported_tools
+                .push("request_user_input_async".to_string());
+        }
+    });
+    let provider_info = ModelProviderInfo {
+        name: "Function Search Gateway".to_string(),
+        capabilities: Some(ModelProviderCapabilities {
+            supports_native_tool_search: Some(false),
+            ..Default::default()
+        }),
+        ..ModelProviderInfo::default()
+    };
+    update_config(&mut turn, |config| {
+        config.model_provider_id = "function-search".to_string();
+        config.model_provider = provider_info.clone();
+    });
+    turn.provider = create_model_provider(provider_info, turn.auth_manager.clone());
+
+    let before_router =
+        plan_with_model_and_cache(&turn, turn.model_info(), ToolPlanInputs::default(), &cache);
+    let deferred_model_only = before_router
+        .deferred_tools()
+        .filter(|tool| tool.exposure == ToolExposure::DeferredModelOnly)
+        .map(|tool| tool.runtime.tool_name())
+        .collect::<Vec<_>>();
+    assert!(
+        !deferred_model_only.is_empty(),
+        "expected deferred model-only message_user tools in Code Mode-only router"
+    );
+    let before_plan = ToolPlanProbe::from_router(before_router);
+    before_plan.assert_visible_contains(&["tool_search"]);
+
+    cache.activate_tools(deferred_model_only.clone());
+    let after_router =
+        plan_with_model_and_cache(&turn, turn.model_info(), ToolPlanInputs::default(), &cache);
+    assert!(
+        after_router
+            .deferred_tools()
+            .all(|tool| tool.exposure != ToolExposure::DeferredModelOnly),
+        "all deferred model-only tools should be upgraded after activation"
+    );
+    for tool_name in &deferred_model_only {
+        assert_eq!(
+            after_router.tool_exposure_for_test(tool_name),
+            Some(ToolExposure::DirectModelOnly),
+            "activated model-only tool {tool_name} should upgrade to DirectModelOnly"
+        );
+    }
+    let after_plan = ToolPlanProbe::from_router(after_router);
+    after_plan.assert_visible_contains(&["tool_search", "message_user"]);
+}
+
+#[tokio::test]
 async fn mcp_and_tool_search_follow_direct_and_deferred_tool_exposure() {
     let direct_mcp = probe_with(
         |_| {},
@@ -2036,8 +2373,8 @@ async fn code_mode_tool_search_respects_exclusions_and_requires_deferred_tools()
         )
         .await;
 
-        let has_tool_search = deferred_server_tools || deferred_resource_tools;
-        let has_nested_tool_search = has_tool_search && !exclude_functions;
+        let has_tool_search = true;
+        let has_nested_tool_search = !exclude_functions;
         for name in [
             "list_mcp_resources",
             "list_mcp_resource_templates",
@@ -2048,7 +2385,7 @@ async fn code_mode_tool_search_respects_exclusions_and_requires_deferred_tools()
             let (registered, absent, exposure) = if deferred_resource_tools {
                 (namespaced, plain, ToolExposure::Deferred)
             } else {
-                (plain, namespaced, ToolExposure::Direct)
+                (plain, namespaced, ToolExposure::Deferred)
             };
             assert_eq!(plan.exposure(&registered.to_string()), exposure);
             plan.assert_registered_lacks(&[&absent.to_string()]);
