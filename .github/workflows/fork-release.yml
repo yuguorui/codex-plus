@@ -105,7 +105,7 @@ jobs:
             target: aarch64-unknown-linux-musl
             binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
             cargo-build-jobs: "2"
-          - runner: macos-15
+          - runner: macos-26
             target: aarch64-apple-darwin
             binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             cargo-build-jobs: "4"
