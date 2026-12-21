@@ -156,6 +156,7 @@ async fn completed_output_preserves_bytes_before_subscription(
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
+        "proof".to_string(),
         cwd,
         /*process_id*/ 123,
         /*plugin_attribution*/ None,
@@ -164,6 +165,8 @@ async fn completed_output_preserves_bytes_before_subscription(
         /*network_denial_monitor*/ None,
         /*publication*/ None,
         /*plugin_metrics_sidecar*/ None,
+        /*is_daemon*/ false,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
     ));
     stdout_tx.send(late_output.to_vec())?;
     drop(stdout_tx);
@@ -377,6 +380,7 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
+        "proof".to_string(),
         cwd,
         /*process_id*/ 123,
         /*plugin_attribution*/ None,
@@ -385,6 +389,8 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         Some(network_denial_monitor),
         /*publication*/ None,
         /*plugin_metrics_sidecar*/ None,
+        /*is_daemon*/ false,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
     ));
 
     let exited_at = Instant::now();

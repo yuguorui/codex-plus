@@ -19,6 +19,7 @@ pub use responses_headers::CodexResponsesHeaders;
 pub use responses_headers::UsageAttributionPolicy;
 mod responses_metadata;
 mod responses_retry;
+pub(crate) mod scheduler;
 pub(crate) mod session;
 pub use codex_protocol::InvalidRequestCountry;
 pub use codex_protocol::RequestCountry;

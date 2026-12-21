@@ -303,6 +303,7 @@ mod model_id_mapping;
 pub(crate) mod multi_agents;
 mod plugin_selection;
 pub(crate) mod prompts;
+pub(crate) mod reactive_notifications;
 mod realtime_handoff;
 mod realtime_history;
 mod retained_context;
