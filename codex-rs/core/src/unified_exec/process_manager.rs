@@ -46,6 +46,8 @@ use crate::tools::runtimes::unified_exec::UnifiedExecRequest as UnifiedExecToolR
 use crate::tools::runtimes::unified_exec::UnifiedExecRuntime;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
+use crate::unified_exec::BackgroundTaskSnapshot;
+use crate::unified_exec::BackgroundTaskStatus;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::MAX_YIELD_TIME_MS;
@@ -54,6 +56,7 @@ use crate::unified_exec::MIN_YIELD_TIME_MS;
 use crate::unified_exec::ProcessEntry;
 use crate::unified_exec::ProcessIdReservation;
 use crate::unified_exec::ProcessStore;
+use crate::unified_exec::ReactiveProcessState;
 use crate::unified_exec::TerminalSession;
 use crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
 use crate::unified_exec::UnifiedExecContext;
@@ -699,6 +702,15 @@ impl UnifiedExecProcessManager {
         if stop_if_cancelled() {
             store = None;
         }
+        let exit_notification_suppressed = Arc::new(AtomicBool::new(
+            stopped
+                || completion.is_some()
+                || prepared.is_daemon
+                || !context
+                    .session
+                    .features()
+                    .enabled(codex_features::Feature::ReactiveTasks),
+        ));
         if stopped || process_stored {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             initial_exec_command_guard.active = Some(Arc::clone(&initial_exec_command_active));
@@ -716,6 +728,8 @@ impl UnifiedExecProcessManager {
                 start,
                 &request.reservation,
                 prepared.tty,
+                prepared.is_daemon,
+                Arc::clone(&exit_notification_suppressed),
                 deferred_network_approval.clone(),
                 network_denial_monitor,
                 publication.take(),
@@ -730,6 +744,7 @@ impl UnifiedExecProcessManager {
                 return Err(UnifiedExecError::Cancelled);
             }
             if resumable && context.cancellation_token.is_cancelled() && process.exit_reported() {
+                exit_notification_suppressed.store(true, Ordering::Release);
                 // Only replay remains. Release the shared proxy after the normal
                 // denial grace period, even if remote output is still open.
                 let _ =
@@ -776,6 +791,7 @@ impl UnifiedExecProcessManager {
         } {
             output
         } else if process_stored {
+            exit_notification_suppressed.store(true, Ordering::Release);
             return Err(UnifiedExecError::Cancelled);
         } else {
             process.output_drained_notify().notified().await;
@@ -809,6 +825,7 @@ impl UnifiedExecProcessManager {
             )
             .await;
             if process_stored {
+                exit_notification_suppressed.store(true, Ordering::Release);
                 self.release_process(process_id, &process).await;
             }
             return Err(fail_process_with_message(process.as_ref(), message));
@@ -829,6 +846,7 @@ impl UnifiedExecProcessManager {
             )
             .await;
             if process_stored {
+                exit_notification_suppressed.store(true, Ordering::Release);
                 self.release_process(process_id, &process).await;
             }
             if let Err(message) = finish_result {
@@ -846,8 +864,36 @@ impl UnifiedExecProcessManager {
                 .refresh_process_state(process_id, &process, retention)
                 .await
             {
-                ProcessStatus::Alive { process_id, .. } => (Some(process_id), None),
-                ProcessStatus::Exited { exit_code, entry } => {
+                ProcessStatus::Alive { process_id, .. } => {
+                    // The command yielded to the background; arm any configured
+                    // notification timeout now that initial output collection is done.
+                    if !prepared.is_daemon
+                        && context
+                            .session
+                            .features()
+                            .enabled(codex_features::Feature::ReactiveTasks)
+                        && let Some(timeout_secs) =
+                            prepared.notification_timeout_seconds.filter(|s| *s > 0)
+                    {
+                        self.arm_notification_timeout(
+                            process_id,
+                            &process,
+                            Arc::clone(&context.session),
+                            prepared.hook_command.clone(),
+                            Arc::clone(&output_buffer),
+                            start,
+                            timeout_secs,
+                            Arc::clone(&exit_notification_suppressed),
+                        )
+                        .await;
+                    }
+                    (Some(process_id), None)
+                }
+                ProcessStatus::Exited {
+                    exit_code,
+                    mut entry,
+                } => {
+                    entry.reactive.suppress_and_abort();
                     entry.process.cancellation_token().cancel();
                     if let Err(message) = finish_deferred_network_approval_after_process_exit(
                         deferred_network_approval.take(),
@@ -1190,7 +1236,11 @@ impl UnifiedExecProcessManager {
                 call_id,
                 process_id,
             } => (Some(process_id), None, call_id),
-            ProcessStatus::Exited { exit_code, entry } => {
+            ProcessStatus::Exited {
+                exit_code,
+                mut entry,
+            } => {
+                entry.reactive.suppress_and_abort();
                 entry.process.cancellation_token().cancel();
                 let call_id = entry.call_id.clone();
                 if let Err(message) =
@@ -1344,6 +1394,8 @@ impl UnifiedExecProcessManager {
         started_at: Instant,
         reservation: &Arc<ProcessIdReservation>,
         tty: bool,
+        is_daemon: bool,
+        exit_notification_suppressed: Arc<AtomicBool>,
         network_approval: Option<DeferredNetworkApproval>,
         network_denial_monitor: Option<tokio::task::JoinHandle<()>>,
         publication: Option<TaskTrackerToken>,
@@ -1354,6 +1406,7 @@ impl UnifiedExecProcessManager {
         let process_id = reservation.id;
         let plugin_metrics_sidecar =
             metrics_sidecar.map(|sidecar| Arc::new(std::sync::Mutex::new(Some(sidecar))));
+        let watcher_hook_command = hook_command.clone();
         let entry = ProcessEntry {
             process: Arc::clone(&process),
             plugin_metrics_sidecar: plugin_metrics_sidecar.clone(),
@@ -1368,6 +1421,12 @@ impl UnifiedExecProcessManager {
             network_approval,
             session: Arc::downgrade(&context.session),
             last_used: started_at,
+            reactive: ReactiveProcessState {
+                is_daemon,
+                started_at: Some(started_at),
+                exit_notification_suppressed: Arc::clone(&exit_notification_suppressed),
+                timeout_watcher: None,
+            },
         };
         let stopped = store.is_none();
         let pruned_entry = store.and_then(|mut store| {
@@ -1380,6 +1439,7 @@ impl UnifiedExecProcessManager {
             Arc::clone(&process),
             context,
             command.to_vec(),
+            watcher_hook_command,
             cwd,
             process_id,
             plugin_attribution,
@@ -1388,6 +1448,8 @@ impl UnifiedExecProcessManager {
             network_denial_monitor,
             publication,
             plugin_metrics_sidecar,
+            is_daemon,
+            exit_notification_suppressed,
         );
         if stopped {
             let reservation = Arc::clone(reservation);
@@ -1408,7 +1470,8 @@ impl UnifiedExecProcessManager {
             tokio::spawn(watcher);
         }
         // Install the watcher before cancellable cleanup, and outside the process-store lock.
-        if let Some(pruned_entry) = pruned_entry {
+        if let Some(mut pruned_entry) = pruned_entry {
+            pruned_entry.reactive.suppress_and_abort();
             unregister_network_approval_for_entry(&pruned_entry);
             pruned_entry.process.terminate();
         }
@@ -1913,7 +1976,8 @@ impl UnifiedExecProcessManager {
             store.processes.drain().map(|(_, entry)| entry).collect()
         };
 
-        futures::future::join_all(entries.into_iter().map(|entry| async move {
+        futures::future::join_all(entries.into_iter().map(|mut entry| async move {
+            entry.reactive.suppress_and_abort();
             unregister_network_approval_for_entry(&entry);
             if graceful {
                 entry.process.terminate_gracefully().await;
@@ -1922,6 +1986,167 @@ impl UnifiedExecProcessManager {
             }
         }))
         .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn arm_notification_timeout(
+        &self,
+        process_id: i32,
+        process: &Arc<UnifiedExecProcess>,
+        session: Arc<crate::session::session::Session>,
+        hook_command: String,
+        output_buffer: Arc<tokio::sync::Mutex<OutputBuffers>>,
+        started_at: Instant,
+        timeout_secs: u64,
+        exit_notification_suppressed: Arc<AtomicBool>,
+    ) {
+        let exit_token = process.cancellation_token();
+        let process_weak = Arc::downgrade(process);
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = exit_token.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {}
+            }
+            let Some(process) = process_weak.upgrade() else {
+                return;
+            };
+            if process.has_exited() || exit_notification_suppressed.load(Ordering::Acquire) {
+                return;
+            }
+            let output_tail = {
+                let guard = output_buffer.lock().await;
+                String::from_utf8_lossy(&guard.transcript.to_bytes_with_omission_marker())
+                    .to_string()
+            };
+            session
+                .deliver_reactive_notification(
+                    crate::session::reactive_notifications::ReactiveNotification::command_still_running(
+                        process_id,
+                        &hook_command,
+                        started_at.elapsed(),
+                        &output_tail,
+                    ),
+                )
+                .await;
+        });
+
+        let mut store = self.process_store.lock().await;
+        if let Some(entry) = store
+            .processes
+            .get_mut(&process_id)
+            .filter(|entry| Arc::ptr_eq(&entry.process, process))
+        {
+            if let Some(prev) = entry.reactive.timeout_watcher.replace(handle) {
+                prev.abort();
+            }
+        } else {
+            handle.abort();
+        }
+    }
+
+    pub(crate) async fn list_task_snapshots(&self) -> Vec<BackgroundTaskSnapshot> {
+        let items: Vec<(
+            i32,
+            String,
+            PathUri,
+            bool,
+            bool,
+            Option<i32>,
+            Duration,
+            Arc<tokio::sync::Mutex<OutputBuffers>>,
+        )> = {
+            let store = self.process_store.lock().await;
+            let mut entries: Vec<_> = store.processes.values().collect();
+            entries.sort_by_key(|entry| entry.process_id);
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let elapsed = entry
+                        .reactive
+                        .started_at
+                        .unwrap_or(entry.last_used)
+                        .elapsed();
+                    (
+                        entry.process_id,
+                        entry.hook_command.clone(),
+                        entry.cwd.clone(),
+                        entry.reactive.is_daemon,
+                        entry.process.has_exited(),
+                        entry.process.exit_code(),
+                        elapsed,
+                        Arc::clone(&entry.process.output_handles().output_buffer),
+                    )
+                })
+                .collect()
+        };
+
+        let mut snapshots = Vec::with_capacity(items.len());
+        for (process_id, command, cwd, is_daemon, has_exited, exit_code, elapsed, buf) in items {
+            let output_bytes = buf.lock().await.transcript.total_bytes();
+            snapshots.push(BackgroundTaskSnapshot {
+                process_id,
+                command,
+                cwd,
+                is_daemon,
+                has_exited,
+                exit_code,
+                elapsed,
+                output_bytes,
+            });
+        }
+        snapshots
+    }
+
+    pub(crate) async fn task_status(
+        &self,
+        process_id: i32,
+        max_tail_bytes: usize,
+    ) -> Option<BackgroundTaskStatus> {
+        let (command, cwd, is_daemon, has_exited, exit_code, elapsed, buf) = {
+            let store = self.process_store.lock().await;
+            let entry = store.processes.get(&process_id)?;
+            let elapsed = entry
+                .reactive
+                .started_at
+                .unwrap_or(entry.last_used)
+                .elapsed();
+            (
+                entry.hook_command.clone(),
+                entry.cwd.clone(),
+                entry.reactive.is_daemon,
+                entry.process.has_exited(),
+                entry.process.exit_code(),
+                elapsed,
+                Arc::clone(&entry.process.output_handles().output_buffer),
+            )
+        };
+        let (output_bytes, output_tail) = {
+            let guard = buf.lock().await;
+            let total = guard.transcript.total_bytes();
+            let raw = guard.transcript.to_bytes_with_omission_marker();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let tail = if text.len() > max_tail_bytes {
+                let start = text.floor_char_boundary(text.len() - max_tail_bytes);
+                format!("...[truncated]\n{}", &text[start..])
+            } else {
+                text
+            };
+            (total, tail)
+        };
+        Some(BackgroundTaskStatus {
+            snapshot: BackgroundTaskSnapshot {
+                process_id,
+                command,
+                cwd,
+                is_daemon,
+                has_exited,
+                exit_code,
+                elapsed,
+                output_bytes,
+            },
+            output_tail,
+        })
     }
 
     pub(crate) async fn resolve_terminal(
@@ -1962,10 +2187,11 @@ impl UnifiedExecProcessManager {
 
     pub(crate) async fn terminate_process(&self, process_id: i32) -> bool {
         let (process, already_exited) = {
-            let store = self.process_store.lock().await;
-            let Some(entry) = store.processes.get(&process_id) else {
+            let mut store = self.process_store.lock().await;
+            let Some(entry) = store.processes.get_mut(&process_id) else {
                 return false;
             };
+            entry.reactive.suppress_and_abort();
             (Arc::clone(&entry.process), entry.process.has_exited())
         };
 

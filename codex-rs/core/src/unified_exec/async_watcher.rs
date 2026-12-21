@@ -1,6 +1,8 @@
 use codex_protocol::openai_models::CatalogModel;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use tokio::sync::Mutex;
 use tokio::time::Duration;
@@ -133,6 +135,7 @@ pub(crate) fn exit_watcher(
     process: Arc<UnifiedExecProcess>,
     context: &UnifiedExecContext,
     command: Vec<String>,
+    hook_command: String,
     cwd: PathUri,
     process_id: i32,
     plugin_attribution: Option<PluginCommandAttribution>,
@@ -141,6 +144,8 @@ pub(crate) fn exit_watcher(
     network_denial_monitor: Option<tokio::task::JoinHandle<()>>,
     publication: Option<TaskTrackerToken>,
     plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
+    is_daemon: bool,
+    exit_notification_suppressed: Arc<AtomicBool>,
 ) -> impl Future<Output = ()> + Send + 'static + use<> {
     let session_ref = Arc::clone(&context.session);
     let turn_ref = Arc::clone(&context.step_context.turn);
@@ -148,6 +153,7 @@ pub(crate) fn exit_watcher(
     let model_context = context.step_context.model_context();
     let call_id = context.call_id.clone();
     let exit_token = process.cancellation_token();
+    let collection_finished = process.output_handles().collection_finished.clone();
     let output_drained = process.output_drained_notify();
     let interaction_lock = process.interaction_lock();
 
@@ -168,53 +174,87 @@ pub(crate) fn exit_watcher(
         let plugin_metrics_sidecar = plugin_metrics_sidecar
             .as_ref()
             .and_then(take_plugin_metrics_sidecar);
-        if let Some(message) = process.failure_message() {
-            drop(plugin_metrics_sidecar);
-            emit_failed_exec_end_for_unified_exec(
-                &process,
-                session_ref,
-                turn_ref,
-                model_info,
-                call_id,
-                command,
-                cwd,
-                Some(process_id.to_string()),
-                plugin_attribution,
-                output_buffer,
-                String::new(),
-                message,
-                duration,
-            )
-            .await;
-        } else {
-            let exit_code = process.exit_code().unwrap_or(-1);
-            let timed_out = process.timed_out();
-            finish_and_track_measurements(
-                plugin_metrics_sidecar,
-                exit_code,
-                &session_ref,
-                &turn_ref,
-                &model_context,
-                &call_id,
-            )
-            .await;
-            emit_exec_end_for_unified_exec(
-                &process,
-                session_ref,
-                turn_ref,
-                model_info,
-                call_id,
-                command,
-                cwd,
-                Some(process_id.to_string()),
-                plugin_attribution,
-                output_buffer,
-                "",
-                exit_code,
-                duration,
-                timed_out,
-            )
-            .await;
+        let (reactive_exit_code, reactive_fallback_message) =
+            if let Some(message) = process.failure_message() {
+                drop(plugin_metrics_sidecar);
+                emit_failed_exec_end_for_unified_exec(
+                    &process,
+                    Arc::clone(&session_ref),
+                    turn_ref,
+                    model_info,
+                    call_id,
+                    command,
+                    cwd,
+                    Some(process_id.to_string()),
+                    plugin_attribution,
+                    Arc::clone(&output_buffer),
+                    String::new(),
+                    message.clone(),
+                    duration,
+                )
+                .await;
+                (Some(-1), Some(message))
+            } else {
+                let exit_code = process.exit_code().unwrap_or(-1);
+                let timed_out = process.timed_out();
+                finish_and_track_measurements(
+                    plugin_metrics_sidecar,
+                    exit_code,
+                    &session_ref,
+                    &turn_ref,
+                    &model_context,
+                    &call_id,
+                )
+                .await;
+                emit_exec_end_for_unified_exec(
+                    &process,
+                    Arc::clone(&session_ref),
+                    turn_ref,
+                    model_info,
+                    call_id,
+                    command,
+                    cwd,
+                    Some(process_id.to_string()),
+                    plugin_attribution,
+                    Arc::clone(&output_buffer),
+                    "",
+                    exit_code,
+                    duration,
+                    timed_out,
+                )
+                .await;
+                (Some(exit_code), None)
+            };
+
+        // Wait until the initial exec_command call has decided whether the command
+        // yielded to background or completed synchronously, eliminating duplicate wakes.
+        // Skip waiting altogether when notifications are already suppressed (e.g.
+        // daemon process, feature disabled, or killed/collected synchronously).
+        if !is_daemon
+            && session_ref
+                .features()
+                .enabled(codex_features::Feature::ReactiveTasks)
+            && !exit_notification_suppressed.load(Ordering::Acquire)
+        {
+            collection_finished.cancelled().await;
+            if !exit_notification_suppressed.swap(true, Ordering::AcqRel) {
+                let output_tail = resolve_aggregated_output(
+                    &output_buffer,
+                    reactive_fallback_message.as_deref().unwrap_or(""),
+                )
+                .await;
+                session_ref
+                    .deliver_reactive_notification(
+                        crate::session::reactive_notifications::ReactiveNotification::command_exited(
+                            process_id,
+                            &hook_command,
+                            reactive_exit_code,
+                            duration,
+                            &output_tail,
+                        ),
+                    )
+                    .await;
+            }
         }
     }
 }

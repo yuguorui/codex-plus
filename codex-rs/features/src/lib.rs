@@ -137,6 +137,9 @@ pub enum Feature {
     ChatgptAccountSwitching,
     /// Enable deterministic JavaScript workflows that orchestrate subagents.
     Workflows,
+    /// Enable reactive completion notifications for background tasks/subagents,
+    /// unified `manage_task`, and session-scoped `schedule` timers/crons.
+    ReactiveTasks,
 
     /// Automatically start the shared local daemon for eligible interactive launches.
     DaemonAutoStart,
@@ -1562,6 +1565,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::Workflows,
         audience: Audience::General,
         key: "workflows",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::ReactiveTasks,
+        audience: Audience::General,
+        key: "reactive_tasks",
         stage: Stage::Stable,
         default_enabled: true,
     },

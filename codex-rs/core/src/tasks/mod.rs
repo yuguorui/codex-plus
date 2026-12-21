@@ -1067,6 +1067,7 @@ impl Session {
     }
 
     pub(crate) async fn close_unified_exec_processes(&self) {
+        self.services.task_scheduler.shutdown_all();
         self.services
             .unified_exec_manager
             .terminate_all_processes(/*graceful*/ true)
@@ -1092,7 +1093,21 @@ impl Session {
     }
 
     pub(crate) async fn list_background_terminals(&self) -> Vec<BackgroundTerminalInfo> {
-        self.services.unified_exec_manager.list_processes().await
+        let mut items = self.services.unified_exec_manager.list_processes().await;
+        let schedules = self.services.task_scheduler.list();
+        if !schedules.is_empty() {
+            #[allow(deprecated)]
+            let cwd: codex_utils_path_uri::PathUri = self.get_config().await.cwd.clone().into();
+            for sched in schedules {
+                items.push(BackgroundTerminalInfo {
+                    item_id: sched.task_id.clone(),
+                    process_id: sched.task_id.clone(),
+                    command: crate::scheduler::format_schedule_display(&sched),
+                    cwd: cwd.clone(),
+                });
+            }
+        }
+        items
     }
 
     pub(crate) async fn terminate_background_terminal(&self, process_id: i32) -> bool {
