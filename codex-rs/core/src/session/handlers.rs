@@ -189,6 +189,14 @@ pub async fn inter_agent_communication(
     start_options: codex_protocol::turn_input::TurnStartOptions,
 ) {
     let trigger_turn = communication.trigger_turn;
+    let sender = communication.author.as_str().to_string();
+    sess.services
+        .task_scheduler
+        .publish_event(crate::scheduler::ReactiveEvent {
+            sender_id: format!("agent:{sender}"),
+            aliases: vec![sender.clone()],
+            kind: crate::scheduler::ReactiveEventKind::SubagentMessage { sender },
+        });
     sess.input_queue
         .enqueue_mailbox_communication(communication, start_options);
     crate::agent_communication::emit_agent_communication_receive(&sub_id);
@@ -554,6 +562,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     sess.async_hook_results.close();
     while sess.async_hook_results.try_recv().is_ok() {}
     // Prevent interrupted starts from registering after the last terminal drain.
+    sess.services.task_scheduler.shutdown_all();
     let writes = &sess.services.unified_exec_manager.startup_publications;
     writes.close();
     sess.services
