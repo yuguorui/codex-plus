@@ -26,6 +26,7 @@ use crate::tools::handlers::LEGACY_ENVIRONMENT_ID_DESCRIPTION;
 use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
 use crate::tools::handlers::ListMcpResourceTemplatesHandler;
 use crate::tools::handlers::ListMcpResourcesHandler;
+use crate::tools::handlers::ManageTaskHandler;
 use crate::tools::handlers::NewContextWindowHandler;
 use crate::tools::handlers::PlanHandler;
 use crate::tools::handlers::ReadGuardianApprovalArtifactHandler;
@@ -34,6 +35,7 @@ use crate::tools::handlers::RequestPermissionsHandler;
 use crate::tools::handlers::RequestPluginInstallHandler;
 use crate::tools::handlers::RequestUserInputAsyncHandler;
 use crate::tools::handlers::RequestUserInputHandler;
+use crate::tools::handlers::ScheduleHandler;
 use crate::tools::handlers::SendMessageToUserAsyncHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
@@ -615,10 +617,21 @@ pub(crate) fn finalize_tool_router(
                 name.namespace.as_deref() == Some(namespace) || name.is_default_namespace()
             })
     };
+    let is_reactive_task_tool = |tool: &RegisteredTool| {
+        let name = tool.runtime.tool_name();
+        tool.is_trusted
+            && name.is_default_namespace()
+            && matches!(
+                name.name.as_str(),
+                crate::tools::handlers::manage_task::MANAGE_TASK_TOOL_NAME
+                    | crate::tools::handlers::schedule::SCHEDULE_TOOL_NAME
+            )
+    };
     let search_exposure = if tool_search_enabled(model_info, &registry)
         && registry.entries().any(|tool| {
             tool.runtime.tool_name() != tool_search_name
                 && tool.exposure.is_deferred()
+                && !is_reactive_task_tool(tool)
                 && (!search_owned || !is_request_or_resource_tool(tool))
                 && tool.runtime.search_info().is_some()
         }) {
@@ -1620,9 +1633,12 @@ fn add_shell_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistr
     }
     let exec_permission_approvals_enabled = features.enabled(Feature::ExecPermissionApprovals)
         && context.tool_policy.expose_additional_permissions;
+    let reactive_tasks_enabled = features.enabled(Feature::ReactiveTasks)
+        && !crate::guardian::is_basic_session_source(&turn_context.session_source);
     let options = ExecCommandHandlerOptions {
         allow_tty: features.enabled(Feature::UnifiedExecTty),
         exec_permission_approvals_enabled,
+        reactive_notifications_enabled: reactive_tasks_enabled,
         environment_id_description: context.executor_environment_id_description(),
         include_windows_shell_guidance: should_include_windows_shell_guidance(context.environments),
         has_powershell: context.environments.turn_environments().any(|environment| {
@@ -1634,7 +1650,18 @@ fn add_shell_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistr
     };
     if features.enabled(Feature::UnifiedExec) {
         registry.add(ExecCommandHandler::new(options));
-        registry.add(WriteStdinHandler);
+        registry.add(WriteStdinHandler::new(reactive_tasks_enabled));
+        if reactive_tasks_enabled {
+            let manage_task = ManageTaskHandler;
+            let manage_exposure =
+                context.exposure_when_discoverable(registry, &manage_task.tool_name());
+            registry.add_with_exposure(manage_task, manage_exposure);
+
+            let schedule = ScheduleHandler;
+            let schedule_exposure =
+                context.exposure_when_discoverable(registry, &schedule.tool_name());
+            registry.add_with_exposure(schedule, schedule_exposure);
+        }
     } else {
         // Managed requirements are the only configuration path that can keep
         // unified exec disabled. Preserve command execution without exposing a

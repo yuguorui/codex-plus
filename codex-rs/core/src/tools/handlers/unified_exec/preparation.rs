@@ -58,6 +58,8 @@ pub(crate) struct PreparedExecCommand {
     pub(crate) prefix_rule: Option<Vec<String>>,
     pub(crate) tty: bool,
     pub(crate) yield_time_ms: u64,
+    pub(crate) is_daemon: bool,
+    pub(crate) notification_timeout_seconds: Option<u64>,
     pub(crate) max_output_tokens: Option<usize>,
     pub(crate) completion_timeout: Option<Duration>,
 }
@@ -361,6 +363,8 @@ impl<'a> ParsedExecCommand<'a> {
             resolved: resolved_command,
             hook_command: args.cmd,
             yield_time_ms: args.yield_time_ms,
+            is_daemon: args.is_daemon,
+            notification_timeout_seconds: args.notification_timeout_seconds,
             max_output_tokens: args.max_output_tokens,
             completion_timeout,
             cwd,

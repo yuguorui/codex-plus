@@ -1634,6 +1634,19 @@ impl GoalUpdates {
     }
 }
 
+const REACTIVE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const REACTIVE_IDLE_SHUTDOWN_POLLS: u8 = 2;
+
+async fn has_pending_reactive_tasks(client: &AppServerClient, thread_id: Option<ThreadId>) -> bool {
+    let (AppServerClient::InProcess(embedded), Some(thread_id)) = (client, thread_id) else {
+        return false;
+    };
+    embedded
+        .has_pending_reactive_tasks(thread_id)
+        .await
+        .unwrap_or(false)
+}
+
 async fn finish_turn(
     mut client: AppServerClient,
     mut request_ids: RequestIdSequencer,
@@ -1654,21 +1667,25 @@ async fn finish_turn(
     let mut goal = GoalUpdates::default();
     // The server can decline an automatic turn without changing the active goal.
     let mut goal_turn_deadline = None;
+    let mut waiting_for_reactive_turn = false;
+    let mut reactive_idle_polls: u8 = 0;
     // Track whether a fatal error was reported by the server so we can
     // exit with a non-zero status for automation-friendly signaling.
     let mut error_seen = false;
     let mut cloud_turn_started = matches!(client, AppServerClient::Cloud(_)).then_some(false);
     let mut interrupt_channel_open = true;
     let primary_thread_id_for_requests = thread_id;
+    let parsed_primary_thread_id = ThreadId::from_string(&primary_thread_id_for_requests).ok();
     loop {
         let server_event = tokio::select! {
+            biased;
             maybe_interrupt = interrupt_rx.recv(), if interrupt_channel_open => {
                 if maybe_interrupt.is_none() {
                     interrupt_channel_open = false;
                     continue;
                 }
                 // A turn can complete before the interrupt reaches the server.
-                error_seen |= follow_goals;
+                error_seen |= follow_goals || waiting_for_reactive_turn;
                 if let Err(err) = send_request_with_response::<TurnInterruptResponse>(
                     &client,
                     ClientRequest::TurnInterrupt {
@@ -1689,17 +1706,37 @@ async fn finish_turn(
                 {
                     warn!("turn/interrupt failed: {err}");
                 }
-                if goal_turn_deadline.is_some() {
+                if goal_turn_deadline.is_some() || waiting_for_reactive_turn {
                     break;
                 }
                 continue;
             }
+            maybe_event = client.next_event() => maybe_event,
             _ = tokio::time::sleep_until(goal_turn_deadline.unwrap_or_else(Instant::now)), if goal_turn_deadline.is_some() => {
                 event_processor.process_warning("Timed out waiting for the next goal turn to start.".to_string());
                 error_seen = true;
                 break;
             }
-            maybe_event = client.next_event() => maybe_event,
+            _ = tokio::time::sleep(REACTIVE_WAIT_POLL_INTERVAL), if waiting_for_reactive_turn => {
+                if has_pending_reactive_tasks(&client, parsed_primary_thread_id).await {
+                    reactive_idle_polls = 0;
+                } else {
+                    reactive_idle_polls = reactive_idle_polls.saturating_add(1);
+                    if reactive_idle_polls >= REACTIVE_IDLE_SHUTDOWN_POLLS {
+                        if let Err(err) = request_shutdown(
+                            &client,
+                            &mut request_ids,
+                            &primary_thread_id_for_requests,
+                        )
+                        .await
+                        {
+                            warn!("thread/unsubscribe failed during shutdown: {err}");
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
         };
 
         let Some(server_event) = server_event else {
@@ -1729,17 +1766,22 @@ async fn finish_turn(
                         goal.complete_turn(&done.turn.id);
                     }
                     ServerNotification::TurnStarted(start)
-                        if goal_turn_deadline.is_some()
+                        if (goal_turn_deadline.is_some() || waiting_for_reactive_turn)
                             && start.thread_id == primary_thread_id_for_requests
                             && start.turn.id != task_id =>
                     {
-                        // A queued prompt can win the idle slot. Only follow work
+                        // A queued prompt can win the idle slot. Only follow goal work
                         // rooted in the prompt submitted by this invocation.
-                        if start.turn.root_turn_id.as_deref() != Some(root_turn_id.as_str()) {
+                        if goal_turn_deadline.is_some()
+                            && !waiting_for_reactive_turn
+                            && start.turn.root_turn_id.as_deref() != Some(root_turn_id.as_str())
+                        {
                             break;
                         }
                         task_id.clone_from(&start.turn.id);
                         goal_turn_deadline = None;
+                        waiting_for_reactive_turn = false;
+                        reactive_idle_polls = 0;
                     }
                     _ => {}
                 }
@@ -1747,6 +1789,9 @@ async fn finish_turn(
                     if !goal.active {
                         break;
                     }
+                    continue;
+                }
+                if waiting_for_reactive_turn {
                     continue;
                 }
                 if let ServerNotification::Error(payload) = &notification {
@@ -1817,6 +1862,17 @@ async fn finish_turn(
                         CodexStatus::Running => {}
                         CodexStatus::InitiateShutdown if goal.active && !error_seen => {
                             goal_turn_deadline = Some(Instant::now() + Duration::from_secs(30));
+                        }
+                        CodexStatus::InitiateShutdown
+                            if !error_seen
+                                && has_pending_reactive_tasks(
+                                    &client,
+                                    parsed_primary_thread_id,
+                                )
+                                .await =>
+                        {
+                            waiting_for_reactive_turn = true;
+                            reactive_idle_polls = 0;
                         }
                         CodexStatus::InitiateShutdown => {
                             if let Err(err) = request_shutdown(

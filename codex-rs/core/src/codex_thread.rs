@@ -1167,6 +1167,13 @@ impl CodexThread {
         self.session.active_turn.lock().await.is_some()
     }
 
+    /// Returns whether this thread has active non-daemon background tasks,
+    /// schedules, running child subagents, or in-flight reactive wakeups that
+    /// are expected to trigger a follow-up turn.
+    pub async fn has_pending_reactive_tasks(&self) -> bool {
+        self.session.has_pending_reactive_tasks().await
+    }
+
     /// Returns admission and turn identity from the same current-slot snapshot.
     pub async fn turn_admission_state(&self) -> TurnAdmissionState {
         let active = self.session.active_turn.lock().await;

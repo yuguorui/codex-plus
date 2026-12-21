@@ -4,6 +4,7 @@ use crate::function_tool::FunctionCallError;
 use crate::maybe_emit_implicit_skill_invocation;
 use crate::session::session::Session;
 use crate::tools::context::AbortedToolOutput;
+use crate::tools::context::BackgroundNotificationMode;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
@@ -59,6 +60,7 @@ const EXEC_COMMAND_REJECTION_MAX_BYTES: usize = 900;
 pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) allow_tty: bool,
     pub(crate) exec_permission_approvals_enabled: bool,
+    pub(crate) reactive_notifications_enabled: bool,
     pub(crate) environment_id_description: Option<&'static str>,
     pub(crate) include_windows_shell_guidance: bool,
     pub(crate) has_powershell: bool,
@@ -267,6 +269,7 @@ impl ExecCommandHandler {
                     original_token_count: None,
                     hook_command: Some(output.patch),
                     tool_cwd: Some(output.cwd),
+                    background_notification: BackgroundNotificationMode::None,
                 },
             }));
         }
@@ -347,6 +350,7 @@ impl ExecCommandHandler {
                     original_token_count: Some(original_token_count),
                     hook_command: Some(hook_command),
                     tool_cwd,
+                    background_notification: BackgroundNotificationMode::None,
                 }))
             }
             Err(err) => {
@@ -372,6 +376,8 @@ fn one_shot_exec_command_spec(spec: ToolSpec) -> ToolSpec {
     let properties = spec.parameters.properties.get_or_insert_default();
     properties.remove("tty");
     properties.remove("yield_time_ms");
+    properties.remove("is_daemon");
+    properties.remove("notification_timeout_seconds");
     properties.insert(
         "timeout_ms".to_string(),
         JsonSchema::number(Some(

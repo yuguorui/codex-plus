@@ -584,6 +584,7 @@ fn exec_command_tool_output_formats_truncated_response() {
         original_token_count: Some(10),
         hook_command: None,
         tool_cwd: None,
+        background_notification: BackgroundNotificationMode::None,
     };
     assert_eq!(
         output.log_output(),
@@ -640,6 +641,7 @@ fn exec_command_tool_output_reserves_metadata_budget_and_preserves_policy_units(
             original_token_count: Some(123),
             hook_command: None,
             tool_cwd: None,
+            background_notification: BackgroundNotificationMode::None,
         }
         .to_response_item("call-42", &payload);
 
@@ -686,6 +688,7 @@ fn exec_command_tool_output_preserves_omission_metadata_when_truncated() {
         original_token_count: Some(42_000),
         hook_command: None,
         tool_cwd: None,
+        background_notification: BackgroundNotificationMode::None,
     };
     let expected_header = "Chunk ID: abc123\nWall time: 1.2500 seconds\nProcess exited with code 0\nOriginal token count: 42000\nOutput:\n";
     assert_eq!(
@@ -711,4 +714,49 @@ fn exec_command_tool_output_preserves_omission_metadata_when_truncated() {
     assert!(text.contains("Original token count: 42000"));
     assert!(text.contains("Warning: truncated output (original token count: 42000)"));
     assert_eq!(text.matches(&marker).count(), 1);
+}
+
+#[test]
+fn exec_command_tool_output_includes_background_notification_hints() {
+    let payload = ToolPayload::Function {
+        arguments: "{}".to_string(),
+    };
+    let reactive = ExecCommandToolOutput {
+        event_call_id: "call-bg".to_string(),
+        chunk_id: "chunk-bg".to_string(),
+        wall_time: std::time::Duration::from_secs(10),
+        raw_output: "building...".into(),
+        truncation_policy: TruncationPolicy::Tokens(10_000),
+        max_output_tokens: None,
+        process_id: Some(1234),
+        exit_code: None,
+        original_token_count: None,
+        hook_command: None,
+        tool_cwd: None,
+        background_notification: BackgroundNotificationMode::ReactiveExit,
+    };
+    let ResponseInputItem::FunctionCallOutput { output, .. } =
+        reactive.to_response_item("call-bg", &payload)
+    else {
+        panic!("expected FunctionCallOutput");
+    };
+    let text = output.body.to_text().expect("text output");
+    assert!(text.contains("Process running with session ID 1234\n"));
+    assert!(text.contains("Background task cmd:1234 is running."));
+    assert!(text.contains("<background_task_notification>"));
+    assert!(text.contains("end your turn (call no more tools) to wait"));
+
+    let daemon = ExecCommandToolOutput {
+        background_notification: BackgroundNotificationMode::Daemon,
+        ..reactive
+    };
+    let ResponseInputItem::FunctionCallOutput { output, .. } =
+        daemon.to_response_item("call-bg", &payload)
+    else {
+        panic!("expected FunctionCallOutput");
+    };
+    let daemon_text = output.body.to_text().expect("text output");
+    assert!(daemon_text.contains("Process running with session ID 1234\n"));
+    assert!(daemon_text.contains("Background daemon cmd:1234 is running"));
+    assert!(daemon_text.contains("no automatic exit notification"));
 }

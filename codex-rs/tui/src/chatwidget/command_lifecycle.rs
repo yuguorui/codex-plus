@@ -76,6 +76,36 @@ impl ChatWidget {
     }
 
     pub(super) fn on_terminal_interaction(&mut self, process_id: String, stdin: String) {
+        if process_id.starts_with("sched:") {
+            if let Some(display) = stdin.strip_prefix("\0schedule_started\0") {
+                if let Some(existing) = self
+                    .unified_exec_processes
+                    .iter_mut()
+                    .find(|process| process.key == process_id)
+                {
+                    existing.command_display = display.to_string();
+                } else {
+                    self.unified_exec_processes.push(UnifiedExecProcessSummary {
+                        key: process_id.clone(),
+                        call_id: process_id,
+                        command_display: display.to_string(),
+                        recent_chunks: Vec::new(),
+                        pending: Default::default(),
+                    });
+                }
+                self.sync_unified_exec_footer();
+                return;
+            }
+            if stdin == "\0schedule_ended\0" {
+                let before = self.unified_exec_processes.len();
+                self.unified_exec_processes
+                    .retain(|process| process.key != process_id);
+                if self.unified_exec_processes.len() != before {
+                    self.sync_unified_exec_footer();
+                }
+                return;
+            }
+        }
         if !self.bottom_pane.is_task_running() {
             return;
         }

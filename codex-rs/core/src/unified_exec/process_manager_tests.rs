@@ -638,6 +638,8 @@ async fn remote_terminal(
         Instant::now(),
         &reservation,
         tty,
+        /*is_daemon*/ false,
+        Arc::new(AtomicBool::new(true)),
         /*network_approval*/ None,
         /*network_denial_monitor*/ None,
         /*publication*/ None,
@@ -961,6 +963,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
                 } else {
                     now
                 },
+                reactive: super::ReactiveProcessState::default(),
             },
         );
     }
