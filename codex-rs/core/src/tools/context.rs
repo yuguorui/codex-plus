@@ -536,6 +536,18 @@ impl ToolOutput for AbortedToolOutput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundNotificationMode {
+    #[default]
+    None,
+    /// Non-daemon background command that automatically wakes the agent with a
+    /// `<background_task_notification>` when it exits.
+    ReactiveExit,
+    /// Long-running daemon command (`is_daemon = true`) that does not emit an
+    /// automatic exit notification.
+    Daemon,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecCommandToolOutput {
     pub event_call_id: String,
@@ -552,6 +564,9 @@ pub struct ExecCommandToolOutput {
     /// Effective execution cwd retained for PostToolUse, independent of the collecting
     /// turn. Hook dispatch retains the host fallback for remote tools' local hooks.
     pub tool_cwd: Option<PathUri>,
+    /// Model-facing hint describing reactive exit notification behavior when
+    /// `process_id` is still running in the background.
+    pub background_notification: BackgroundNotificationMode,
 }
 
 impl ToolOutput for ExecCommandToolOutput {
@@ -675,6 +690,19 @@ impl ExecCommandToolOutput {
 
         if let Some(process_id) = &self.process_id {
             sections.push(format!("Process running with session ID {process_id}"));
+            match self.background_notification {
+                BackgroundNotificationMode::None => {}
+                BackgroundNotificationMode::ReactiveExit => {
+                    sections.push(format!(
+                        "Background task cmd:{process_id} is running. The system will automatically wake you with a <background_task_notification> when it exits—do not poll with write_stdin, manage_task, or sleep; continue independent work or end your turn (call no more tools) to wait."
+                    ));
+                }
+                BackgroundNotificationMode::Daemon => {
+                    sections.push(format!(
+                        "Background daemon cmd:{process_id} is running (no automatic exit notification). Use manage_task(action=\"status\"|\"send_input\"|\"kill\", task_id=\"cmd:{process_id}\") to inspect, send input, or stop it."
+                    ));
+                }
+            }
         }
 
         if let Some(original_token_count) = self.original_token_count {

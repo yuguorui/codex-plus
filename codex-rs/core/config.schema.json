@@ -1390,6 +1390,9 @@
             "psp": {
               "type": "boolean"
             },
+            "reactive_tasks": {
+              "type": "boolean"
+            },
             "realtime_conversation": {
               "type": "boolean"
             },
@@ -9434,6 +9437,9 @@
           "type": "boolean"
         },
         "psp": {
+          "type": "boolean"
+        },
+        "reactive_tasks": {
           "type": "boolean"
         },
         "realtime_conversation": {

@@ -44,7 +44,18 @@ impl WriteStdinArgs {
     }
 }
 
-pub struct WriteStdinHandler;
+#[derive(Default)]
+pub struct WriteStdinHandler {
+    reactive_notifications_enabled: bool,
+}
+
+impl WriteStdinHandler {
+    pub(crate) fn new(reactive_notifications_enabled: bool) -> Self {
+        Self {
+            reactive_notifications_enabled,
+        }
+    }
+}
 
 impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
     fn tool_name(&self) -> ToolName {
@@ -52,7 +63,10 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_write_stdin_tool(ShellToolContext::Direct)
+        create_write_stdin_tool(
+            ShellToolContext::Direct,
+            self.reactive_notifications_enabled,
+        )
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -136,7 +150,10 @@ impl WriteStdinHandler {
 
 impl CoreToolRuntime for WriteStdinHandler {
     fn code_mode_spec(&self) -> Option<ToolSpec> {
-        Some(create_write_stdin_tool(ShellToolContext::CodeMode))
+        Some(create_write_stdin_tool(
+            ShellToolContext::CodeMode,
+            self.reactive_notifications_enabled,
+        ))
     }
 
     fn live_environment_resolver(&self) -> Option<LiveEnvironmentResolver> {

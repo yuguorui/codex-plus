@@ -103,6 +103,7 @@ pub(super) fn parse_unified_exec_output(raw: &str) -> Result<ParsedUnifiedExecOu
             r#"Wall time: (?P<wall_time>-?\d+(?:\.\d+)?) seconds\n"#,
             r#"(?:Process exited with code (?P<exit_code>-?\d+)\n)?"#,
             r#"(?:Process running with session ID (?P<process_id>-?\d+)\n)?"#,
+            r#"(?:Background (?:task|daemon) [^\n]+\n)?"#,
             r#"(?:Original token count: (?P<original_token_count>\d+)\n)?"#,
             r#"Output:\n?(?P<output>.*)$"#,
         ))
