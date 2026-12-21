@@ -125,7 +125,10 @@ fn login_description_follows_the_reported_shell() {
 
 #[test]
 fn write_stdin_tool_matches_expected_spec() {
-    let tool = create_write_stdin_tool(ShellToolContext::Direct);
+    let tool = create_write_stdin_tool(
+        ShellToolContext::Direct,
+        /*reactive_notifications_enabled*/ false,
+    );
 
     let properties = BTreeMap::from([
         (
@@ -171,6 +174,27 @@ fn write_stdin_tool_matches_expected_spec() {
             output_schema: Some(unified_exec_output_schema().into()),
         })
     );
+}
+
+#[test]
+fn write_stdin_tool_discourages_polling_when_reactive_notifications_enabled() {
+    let ToolSpec::Function(tool) = create_write_stdin_tool(
+        ShellToolContext::Direct,
+        /*reactive_notifications_enabled*/ true,
+    ) else {
+        panic!("expected function tool spec");
+    };
+
+    assert!(tool.description.contains("end your turn"));
+    assert!(
+        tool.description
+            .contains("Do not use empty `chars` to poll")
+    );
+    let schema = serde_json::to_value(tool.parameters).unwrap();
+    let chars_desc = schema["properties"]["chars"]["description"]
+        .as_str()
+        .expect("chars description");
+    assert!(chars_desc.contains("Do not pass empty `chars` to poll"));
 }
 
 #[test]

@@ -47,11 +47,34 @@ impl UnifiedExecFooter {
             return None;
         }
 
-        let count = self.processes.len();
-        let plural = if count == 1 { "" } else { "s" };
-        Some(format!(
-            "{count} background terminal{plural} running · /ps to view · /stop to close"
-        ))
+        let scheduled_count = self
+            .processes
+            .iter()
+            .filter(|entry| entry.starts_with("[cron ") || entry.starts_with("[timer "))
+            .count();
+        let terminal_count = self.processes.len() - scheduled_count;
+
+        match (terminal_count, scheduled_count) {
+            (t, 0) => {
+                let plural = if t == 1 { "" } else { "s" };
+                Some(format!(
+                    "{t} background terminal{plural} running · /ps to view · /stop to close"
+                ))
+            }
+            (0, s) => {
+                let plural = if s == 1 { "" } else { "s" };
+                Some(format!(
+                    "{s} scheduled task{plural} active · /ps to view · /stop to cancel"
+                ))
+            }
+            (t, s) => {
+                let t_plural = if t == 1 { "" } else { "s" };
+                let s_plural = if s == 1 { "" } else { "s" };
+                Some(format!(
+                    "{t} background terminal{t_plural}, {s} scheduled task{s_plural} active · /ps to view · /stop to close"
+                ))
+            }
+        }
     }
 
     fn render_lines(&self, width: u16) -> Vec<Line<'static>> {
@@ -113,5 +136,25 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         footer.render(Rect::new(0, 0, width, height), &mut buf);
         assert_snapshot!("render_many_sessions", format!("{buf:?}"));
+    }
+
+    #[test]
+    fn summary_text_distinguishes_scheduled_tasks_and_terminals() {
+        let mut footer = UnifiedExecFooter::new();
+        footer.set_processes(vec!["[cron */5 * * * *] check CI".to_string()]);
+        assert_eq!(
+            footer.summary_text().as_deref(),
+            Some("1 scheduled task active · /ps to view · /stop to cancel")
+        );
+
+        footer.set_processes(vec![
+            "cargo test".to_string(),
+            "[cron */5 * * * *] check CI".to_string(),
+            "[timer in 60s] remind me".to_string(),
+        ]);
+        assert_eq!(
+            footer.summary_text().as_deref(),
+            Some("1 background terminal, 2 scheduled tasks active · /ps to view · /stop to close")
+        );
     }
 }

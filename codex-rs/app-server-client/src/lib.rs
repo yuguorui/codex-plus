@@ -454,6 +454,14 @@ impl InProcessAppServerClient {
         self.thread_permissions_reader.read(thread_id).await
     }
 
+    /// Returns whether a loaded embedded thread has pending non-daemon reactive
+    /// background tasks, schedules, subagents, or in-flight wakeups.
+    pub async fn has_pending_reactive_tasks(&self, thread_id: ThreadId) -> IoResult<bool> {
+        self.thread_permissions_reader
+            .has_pending_reactive_tasks(thread_id)
+            .await
+    }
+
     /// Sends a typed client request and returns raw JSON-RPC result.
     ///
     /// Callers that expect a concrete response type should usually prefer

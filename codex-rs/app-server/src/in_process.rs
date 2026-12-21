@@ -313,6 +313,24 @@ impl ThreadPermissionsReader {
             workspace_roots,
         })
     }
+
+    pub async fn has_pending_reactive_tasks(&self, thread_id: ThreadId) -> IoResult<bool> {
+        let thread_manager = self
+            .thread_manager
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| {
+                IoError::new(
+                    ErrorKind::BrokenPipe,
+                    "in-process app-server runtime is closed",
+                )
+            })?;
+        let thread = thread_manager
+            .get_thread(thread_id)
+            .await
+            .map_err(|err| IoError::new(ErrorKind::NotFound, err))?;
+        Ok(thread.has_pending_reactive_tasks().await)
+    }
 }
 
 #[derive(Clone)]

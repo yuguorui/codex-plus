@@ -79,6 +79,20 @@ pub(super) fn create_exec_command_tool(
             .to_string(),
         )),
     );
+    if options.reactive_notifications_enabled {
+        properties.insert(
+            "is_daemon".to_string(),
+            JsonSchema::boolean(Some(
+                "Set to true for long-running background services (dev servers, watchers, tunnels) that are not expected to exit on their own. Leave false (default) for normal commands that terminate; non-daemon commands that continue in the background automatically notify you when they finish.".to_string(),
+            )),
+        );
+        properties.insert(
+            "notification_timeout_seconds".to_string(),
+            JsonSchema::number(Some(
+                "Optional. For non-daemon commands that run in the background after yield_time_ms, send a still-running notification after this many seconds so you can inspect or intervene without polling in a loop.".to_string(),
+            )),
+        );
+    }
     if let Some(description) = options.environment_id_description {
         properties.insert(
             "environment_id".to_string(),
@@ -91,14 +105,17 @@ pub(super) fn create_exec_command_tool(
 
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
-        description: if options.include_windows_shell_guidance {
-            format!(
-                "Runs a command in a PTY, returning output or a session ID for ongoing interaction.\n\n{}",
-                windows_shell_guidance()
-            )
-        } else {
-            "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
-                .to_string()
+        description: {
+            let base = if options.reactive_notifications_enabled {
+                "Runs a command in a PTY, returning output or a session ID if it continues in the background. Non-daemon background commands automatically wake you with a `<background_task_notification>` when they exit—do not poll in a loop with `write_stdin`, `manage_task`, or `sleep`; continue independent work or end your turn (call no more tools) to wait. Use `manage_task` to inspect, send input, or stop tasks."
+            } else {
+                "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+            };
+            if options.include_windows_shell_guidance {
+                format!("{base}\n\n{}", windows_shell_guidance())
+            } else {
+                base.to_string()
+            }
         },
         strict: false,
         defer_loading: None,
@@ -111,7 +128,20 @@ pub(super) fn create_exec_command_tool(
     })
 }
 
-pub(super) fn create_write_stdin_tool(context: ShellToolContext) -> ToolSpec {
+pub(super) fn create_write_stdin_tool(
+    context: ShellToolContext,
+    reactive_notifications_enabled: bool,
+) -> ToolSpec {
+    let chars_description = if reactive_notifications_enabled {
+        "Bytes to write to stdin for interactive prompts (e.g. confirmations or REPL input). Do not pass empty `chars` to poll non-daemon background commands—wait for their automatic exit notification instead."
+    } else {
+        "Bytes to write to stdin. Defaults to empty, which polls without writing."
+    };
+    let yield_time_ms_description = if reactive_notifications_enabled {
+        "Wait before yielding output after writing stdin. Non-empty writes default to 250 ms and cap at 30000 ms."
+    } else {
+        "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."
+    };
     let properties = BTreeMap::from([
         (
             "session_id".to_string(),
@@ -121,24 +151,23 @@ pub(super) fn create_write_stdin_tool(context: ShellToolContext) -> ToolSpec {
         ),
         (
             "chars".to_string(),
-            JsonSchema::string(Some(
-                "Bytes to write to stdin. Defaults to empty, which polls without writing.".to_string(),
-            )),
+            JsonSchema::string(Some(chars_description.to_string())),
         ),
         (
             "yield_time_ms".to_string(),
-            JsonSchema::number(Some(
-                "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.".to_string(),
-            )),
+            JsonSchema::number(Some(yield_time_ms_description.to_string())),
         ),
         ("max_output_tokens".to_string(), context.max_output_tokens()),
     ]);
 
     ToolSpec::Function(ResponsesApiTool {
         name: "write_stdin".to_string(),
-        description:
+        description: if reactive_notifications_enabled {
+            "Writes interactive stdin characters to a running unified exec session and returns recent output. Do not use empty `chars` to poll non-daemon background commands—they automatically notify you on exit; continue independent work or end your turn (call no more tools) to wait."
+        } else {
             "Writes characters to an existing unified exec session and returns recent output."
-                .to_string(),
+        }
+        .to_string(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(
