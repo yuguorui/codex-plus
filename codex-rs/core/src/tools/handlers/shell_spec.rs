@@ -79,6 +79,20 @@ pub(super) fn create_exec_command_tool(
             .to_string(),
         )),
     );
+    if options.reactive_notifications_enabled {
+        properties.insert(
+            "is_daemon".to_string(),
+            JsonSchema::boolean(Some(
+                "Set to true for long-running background services (dev servers, watchers, tunnels) that are not expected to exit on their own. Leave false (default) for normal commands that terminate; non-daemon commands that continue in the background automatically notify you when they finish.".to_string(),
+            )),
+        );
+        properties.insert(
+            "notification_timeout_seconds".to_string(),
+            JsonSchema::number(Some(
+                "Optional. For non-daemon commands that run in the background after yield_time_ms, send a still-running notification after this many seconds so you can inspect or intervene without polling in a loop.".to_string(),
+            )),
+        );
+    }
     if let Some(description) = options.environment_id_description {
         properties.insert(
             "environment_id".to_string(),
@@ -91,14 +105,17 @@ pub(super) fn create_exec_command_tool(
 
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
-        description: if options.include_windows_shell_guidance {
-            format!(
-                "Runs a command in a PTY, returning output or a session ID for ongoing interaction.\n\n{}",
-                windows_shell_guidance()
-            )
-        } else {
-            "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
-                .to_string()
+        description: {
+            let base = if options.reactive_notifications_enabled {
+                "Runs a command in a PTY, returning output or a session ID if it continues in the background. Non-daemon background commands automatically notify you when they exit—do not poll in a loop; use `manage_task` to inspect, send input, or stop tasks."
+            } else {
+                "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+            };
+            if options.include_windows_shell_guidance {
+                format!("{base}\n\n{}", windows_shell_guidance())
+            } else {
+                base.to_string()
+            }
         },
         strict: false,
         defer_loading: None,

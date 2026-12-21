@@ -215,6 +215,60 @@ impl Default for UnifiedExecProcessManager {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BackgroundTaskSnapshot {
+    pub(crate) process_id: i32,
+    pub(crate) command: String,
+    pub(crate) cwd: PathUri,
+    pub(crate) is_daemon: bool,
+    pub(crate) has_exited: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) elapsed: std::time::Duration,
+    pub(crate) output_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BackgroundTaskStatus {
+    pub(crate) snapshot: BackgroundTaskSnapshot,
+    pub(crate) output_tail: String,
+}
+
+pub(crate) struct ReactiveProcessState {
+    pub(crate) is_daemon: bool,
+    pub(crate) started_at: Option<tokio::time::Instant>,
+    pub(crate) exit_notification_suppressed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) timeout_watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Default for ReactiveProcessState {
+    fn default() -> Self {
+        Self {
+            is_daemon: false,
+            started_at: None,
+            exit_notification_suppressed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            timeout_watcher: None,
+        }
+    }
+}
+
+impl ReactiveProcessState {
+    pub(crate) fn suppress_and_abort(&mut self) {
+        self.exit_notification_suppressed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.timeout_watcher.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ReactiveProcessState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.timeout_watcher.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct ProcessEntry {
     process: Arc<UnifiedExecProcess>,
     plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
@@ -229,6 +283,7 @@ struct ProcessEntry {
     network_approval: Option<DeferredNetworkApproval>,
     session: Weak<Session>,
     last_used: tokio::time::Instant,
+    reactive: ReactiveProcessState,
 }
 
 type SharedPluginMetricsSidecar = Arc<std::sync::Mutex<Option<PluginMetricsSidecar>>>;

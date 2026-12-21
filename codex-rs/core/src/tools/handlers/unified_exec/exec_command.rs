@@ -59,6 +59,7 @@ const EXEC_COMMAND_REJECTION_MAX_BYTES: usize = 900;
 pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) allow_tty: bool,
     pub(crate) exec_permission_approvals_enabled: bool,
+    pub(crate) reactive_notifications_enabled: bool,
     pub(crate) environment_id_description: Option<&'static str>,
     pub(crate) include_windows_shell_guidance: bool,
     pub(crate) has_powershell: bool,
@@ -372,6 +373,8 @@ fn one_shot_exec_command_spec(spec: ToolSpec) -> ToolSpec {
     let properties = spec.parameters.properties.get_or_insert_default();
     properties.remove("tty");
     properties.remove("yield_time_ms");
+    properties.remove("is_daemon");
+    properties.remove("notification_timeout_seconds");
     properties.insert(
         "timeout_ms".to_string(),
         JsonSchema::number(Some(

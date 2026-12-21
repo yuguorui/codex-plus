@@ -11,6 +11,7 @@ use crate::agent_communication::AgentCommunicationKind;
 use crate::agent_communication::SamplingPredecessor;
 use crate::session_prefix::format_guardian_interruption_message;
 use crate::session_prefix::format_inter_agent_completion_message;
+use codex_features::Feature;
 use codex_protocol::AgentPath;
 use codex_protocol::ResponseItemId;
 use codex_protocol::items::SubAgentActivityItem;
@@ -36,7 +37,8 @@ impl LocalAgentControl {
     ) {
         let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
             parent_thread_id,
-            agent_path: Some(child_agent_path),
+            agent_path,
+            agent_nickname,
             ..
         }) = &outcome.source
         else {
@@ -44,6 +46,67 @@ impl LocalAgentControl {
         };
         let parent_thread_id = *parent_thread_id;
         let status = outcome.status;
+
+        // Publish unified reactive completion event to the parent thread regardless
+        // of multi-agent protocol version (V1 without agent_path or V2 with agent_path).
+        if let Ok(manager) = self.runtime.upgrade()
+            && let Ok(parent_thread) = manager.get_thread(parent_thread_id).await
+            && parent_thread
+                .session
+                .features()
+                .enabled(Feature::ReactiveTasks)
+        {
+            let child_tid = outcome.thread_id.to_string();
+            let agent_label = agent_path
+                .as_ref()
+                .map(ToString::to_string)
+                .or_else(|| agent_nickname.clone());
+            let (status_label, message) = match &status {
+                AgentStatus::Completed(msg) => ("completed", msg.as_deref()),
+                AgentStatus::Errored(err) => ("errored", Some(err.as_str())),
+                AgentStatus::Shutdown => ("shutdown", None),
+                AgentStatus::Interrupted => ("interrupted", None),
+                AgentStatus::PendingInit | AgentStatus::Running | AgentStatus::NotFound => {
+                    ("finished", None)
+                }
+            };
+            if agent_path.is_none() {
+                // Multi-agent V1 children have no V2 mailbox delivery path; deliver
+                // their terminal outcome reactively through the unified notification bus.
+                let notification =
+                    crate::session::reactive_notifications::ReactiveNotification::subagent_completed(
+                        child_tid,
+                        agent_label.as_deref(),
+                        status_label,
+                        message,
+                    );
+                parent_thread
+                    .session
+                    .deliver_reactive_notification(notification)
+                    .await;
+            } else {
+                // V2 children deliver via the native mailbox below; still publish
+                // on the reactive event bus so `schedule(timer_condition=...)` wakes
+                // uniformly for both subagents and background commands.
+                let mut aliases = vec![child_tid.clone()];
+                if let Some(label) = agent_label {
+                    aliases.push(label);
+                }
+                parent_thread.session.services.task_scheduler.publish_event(
+                    crate::scheduler::ReactiveEvent {
+                        sender_id: format!("agent:{child_tid}"),
+                        aliases,
+                        kind: crate::scheduler::ReactiveEventKind::SubagentCompleted {
+                            thread_id: child_tid,
+                        },
+                    },
+                );
+            }
+        }
+
+        let Some(child_agent_path) = agent_path.as_ref() else {
+            return;
+        };
         let Some(parent_agent_path) = child_agent_path
             .as_str()
             .rsplit_once('/')

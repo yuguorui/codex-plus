@@ -864,6 +864,8 @@ mod tests {
             prefix_rule: None,
             tty: false,
             yield_time_ms: 10_000,
+            is_daemon: false,
+            notification_timeout_seconds: None,
             max_output_tokens: None,
             completion_timeout: None,
         }
