@@ -4,8 +4,10 @@
 //! relies on command output and the background-process status instead of repeating notices.
 
 use super::*;
+#[cfg(test)]
 use crate::style::accent_color;
 use crate::terminal_hyperlinks::adaptive_wrap_hyperlink_lines;
+#[cfg(test)]
 use crate::width::display_width;
 
 #[derive(Debug)]
@@ -127,23 +129,27 @@ pub(crate) fn new_unified_exec_interaction(
     UnifiedExecInteractionCell::new(command_display, stdin)
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct UnifiedExecProcessesCell {
     processes: Vec<UnifiedExecProcessDetails>,
 }
 
+#[cfg(test)]
 impl UnifiedExecProcessesCell {
     fn new(processes: Vec<UnifiedExecProcessDetails>) -> Self {
         Self { processes }
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct UnifiedExecProcessDetails {
     pub(crate) command_display: String,
     pub(crate) recent_chunks: Vec<String>,
 }
 
+#[cfg(test)]
 impl HistoryCell for UnifiedExecProcessesCell {
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
         if width == 0 {
@@ -265,6 +271,7 @@ impl HistoryCell for UnifiedExecProcessesCell {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn new_unified_exec_processes_output(
     processes: Vec<UnifiedExecProcessDetails>,
 ) -> CompositeHistoryCell {

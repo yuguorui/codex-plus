@@ -291,6 +291,7 @@ impl ChatWidget {
             safety_buffering: SafetyBufferingState::default(),
             task_complete_pending: false,
             unified_exec_processes: Vec::new(),
+            ps_state: PsState::default(),
             pending_terminal_restore: None,
             mcp_startup_status: None,
             mcp_startup_last_diagnostics: HashMap::new(),

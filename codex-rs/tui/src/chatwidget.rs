@@ -401,9 +401,12 @@ mod windows_sandbox_prompts;
 use self::status_state::StatusIndicatorState;
 use self::status_state::StatusState;
 use self::status_state::TerminalTitleStatusKind;
+mod ps_view;
 mod status_controls;
 mod status_surface_commands;
 mod status_surfaces;
+use self::ps_view::PsProcessKind;
+use self::ps_view::PsState;
 mod status_view;
 mod statusline_reader;
 pub(crate) use statusline_reader::StatuslineReadEvent;
@@ -748,6 +751,8 @@ pub(crate) struct ChatWidget {
     pub(crate) pet_http_client: codex_http_client::RouteAwareClientPool,
     // Dynamic workflows remain visible without replacing streamed answer/tool cells.
     workflows: WorkflowUiState,
+    // Interactive `/ps` process picker and real-time output buffers.
+    ps_state: PsState,
     // Ambient companion rendered over the transcript area, never inside the footer rows.
     ambient_pet: Option<crate::pets::AmbientPet>,
     configured_pet_load_generation: Option<ConfiguredPetLoadGeneration>,
@@ -1719,6 +1724,7 @@ impl ChatWidget {
         ));
     }
 
+    #[cfg(test)]
     pub(crate) fn add_ps_output(&mut self) {
         let processes = self
             .unified_exec_processes
@@ -1733,7 +1739,7 @@ impl ChatWidget {
 
     fn clean_background_terminals(&mut self) {
         self.submit_op(AppCommand::clean_background_terminals());
-        self.clear_background_terminals();
+        self.stop_background_terminals_locally();
         self.add_info_message(
             "Stopping all background terminals.".to_string(),
             /*hint*/ None,
