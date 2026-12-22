@@ -2337,6 +2337,21 @@ impl BottomPane {
         handled
     }
 
+    pub(crate) fn handle_active_view_mouse(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+        copy_on_select: bool,
+    ) -> bool {
+        let Some(view) = self.view_stack.last_mut() else {
+            return false;
+        };
+        let handled = view.handle_mouse(event, copy_on_select);
+        if handled {
+            self.request_redraw();
+        }
+        handled
+    }
+
     pub(crate) fn show_view(&mut self, view: Box<dyn BottomPaneView>) {
         self.push_view(view);
     }

@@ -163,6 +163,7 @@ pub(crate) struct CompositeHistoryCell {
     pub(super) parts: Vec<Box<dyn HistoryCell>>,
 }
 
+#[cfg(test)]
 impl CompositeHistoryCell {
     pub(crate) fn new(parts: Vec<Box<dyn HistoryCell>>) -> Self {
         Self { parts }

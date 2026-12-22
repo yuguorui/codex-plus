@@ -87,21 +87,38 @@ impl ChatWidget {
                 } else {
                     self.unified_exec_processes.push(UnifiedExecProcessSummary {
                         key: process_id.clone(),
-                        call_id: process_id,
+                        call_id: process_id.clone(),
                         command_display: display.to_string(),
                         recent_chunks: Vec::new(),
                         pending: Default::default(),
                     });
                 }
+                self.ps_state.on_process_begin(
+                    process_id.clone(),
+                    process_id,
+                    display.to_string(),
+                    PsProcessKind::Scheduled,
+                );
                 self.sync_unified_exec_footer();
+                self.refresh_ps_views();
                 return;
             }
             if stdin == "\0schedule_ended\0" {
                 let before = self.unified_exec_processes.len();
                 self.unified_exec_processes
                     .retain(|process| process.key != process_id);
+                let ps_changed = self.ps_state.on_process_end(
+                    &process_id,
+                    &process_id,
+                    /*exit_code*/ None,
+                    /*duration_ms*/ None,
+                    /*aggregated_output*/ None,
+                );
                 if self.unified_exec_processes.len() != before {
                     self.sync_unified_exec_footer();
+                }
+                if ps_changed {
+                    self.refresh_ps_views();
                 }
                 return;
             }
@@ -169,6 +186,9 @@ impl ChatWidget {
             id,
             process_id,
             source,
+            aggregated_output,
+            exit_code,
+            duration_ms,
             ..
         } = &item
         else {
@@ -183,7 +203,13 @@ impl ChatWidget {
             {
                 self.flush_unified_exec_wait_streak();
             }
-            self.track_unified_exec_process_end(id, process_id.as_deref());
+            self.track_unified_exec_process_end_with_details(
+                id,
+                process_id.as_deref(),
+                *exit_code,
+                *duration_ms,
+                aggregated_output.as_deref(),
+            );
             if !self.bottom_pane.is_task_running()
                 && *source != ExecCommandSource::UnifiedExecStartup
             {
@@ -219,25 +245,42 @@ impl ChatWidget {
             .find(|process| process.key == key)
         {
             existing.call_id = call_id.to_string();
-            existing.command_display = command_display;
+            existing.command_display = command_display.clone();
             existing.recent_chunks.clear();
             existing.pending = Default::default();
         } else {
             self.unified_exec_processes.push(UnifiedExecProcessSummary {
-                key,
+                key: key.clone(),
                 call_id: call_id.to_string(),
-                command_display,
+                command_display: command_display.clone(),
                 recent_chunks: Vec::new(),
                 pending: Default::default(),
             });
         }
+        self.ps_state.on_process_begin(
+            key,
+            call_id.to_string(),
+            command_display,
+            PsProcessKind::Terminal,
+        );
         self.sync_unified_exec_footer();
+        self.refresh_ps_views();
+    }
+
+    pub(super) fn stop_background_terminals_locally(&mut self) {
+        self.pending_terminal_restore = None;
+        self.unified_exec_processes.clear();
+        self.ps_state.on_stop_all();
+        self.sync_unified_exec_footer();
+        self.refresh_ps_views();
     }
 
     pub(super) fn clear_background_terminals(&mut self) {
         self.pending_terminal_restore = None;
         self.unified_exec_processes.clear();
+        self.ps_state.clear_all();
         self.sync_unified_exec_footer();
+        self.refresh_ps_views();
     }
 
     pub(crate) fn begin_background_terminal_restore(&mut self) -> uuid::Uuid {
@@ -265,21 +308,48 @@ impl ChatWidget {
                     .any(|process| process.key == terminal.process_id)
             {
                 self.unified_exec_processes.push(UnifiedExecProcessSummary {
-                    key: terminal.process_id,
-                    call_id: terminal.item_id,
-                    command_display: terminal.command,
+                    key: terminal.process_id.clone(),
+                    call_id: terminal.item_id.clone(),
+                    command_display: terminal.command.clone(),
                     recent_chunks: Vec::new(),
                     pending: Default::default(),
                 });
+                let kind = if terminal.process_id.starts_with("sched:") {
+                    PsProcessKind::Scheduled
+                } else {
+                    PsProcessKind::Terminal
+                };
+                self.ps_state.on_process_begin(
+                    terminal.process_id,
+                    terminal.item_id,
+                    terminal.command,
+                    kind,
+                );
             }
         }
         self.sync_unified_exec_footer();
+        self.refresh_ps_views();
     }
 
+    #[cfg(test)]
     pub(super) fn track_unified_exec_process_end(
         &mut self,
         call_id: &str,
         process_id: Option<&str>,
+    ) {
+        self.track_unified_exec_process_end_with_details(
+            call_id, process_id, /*exit_code*/ None, /*duration_ms*/ None,
+            /*aggregated_output*/ None,
+        );
+    }
+
+    pub(super) fn track_unified_exec_process_end_with_details(
+        &mut self,
+        call_id: &str,
+        process_id: Option<&str>,
+        exit_code: Option<i32>,
+        duration_ms: Option<i64>,
+        aggregated_output: Option<&str>,
     ) {
         if let Some((_, exited)) = &mut self.pending_terminal_restore {
             exited.insert(call_id.to_owned());
@@ -288,8 +358,14 @@ impl ChatWidget {
         let before = self.unified_exec_processes.len();
         self.unified_exec_processes
             .retain(|process| process.key != key);
+        let ps_changed =
+            self.ps_state
+                .on_process_end(key, call_id, exit_code, duration_ms, aggregated_output);
         if self.unified_exec_processes.len() != before {
             self.sync_unified_exec_footer();
+        }
+        if ps_changed {
+            self.refresh_ps_views();
         }
     }
 
@@ -302,8 +378,11 @@ impl ChatWidget {
         self.bottom_pane.set_unified_exec_processes(processes);
     }
 
-    /// Record recent stdout/stderr lines for the unified exec footer.
+    /// Record recent stdout/stderr lines for the unified exec footer and live `/ps` view.
     fn track_unified_exec_output_chunk(&mut self, call_id: &str, chunk: &str) {
+        if self.ps_state.on_output_delta(call_id, chunk) {
+            self.refresh_ps_views();
+        }
         let Some(process) = self
             .unified_exec_processes
             .iter_mut()
