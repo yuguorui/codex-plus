@@ -1307,6 +1307,11 @@ pub(crate) enum AppEvent {
         agent_index: usize,
     },
 
+    /// Open the live output viewer for a background process from `/ps`.
+    OpenPsProcessOutput {
+        key: String,
+    },
+
     /// Stop a running workflow.
     StopWorkflow {
         run_id: String,

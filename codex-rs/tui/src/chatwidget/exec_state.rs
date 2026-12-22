@@ -4,6 +4,7 @@ use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_protocol::parse_command::ParsedCommand;
 
 use crate::exec_cell::PendingLine;
+#[cfg(test)]
 use crate::exec_cell::plain_output_text;
 use crate::exec_command::split_command_string;
 
@@ -25,6 +26,7 @@ pub(super) struct UnifiedExecProcessSummary {
 impl UnifiedExecProcessSummary {
     pub(super) const MAX_RECENT_CHUNKS: usize = 3;
 
+    #[cfg(test)]
     pub(super) fn recent_lines(&self) -> Vec<String> {
         let mut lines = self.recent_chunks.clone();
         let pending = plain_output_text(self.pending.clone().render());
