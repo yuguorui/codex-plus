@@ -1041,6 +1041,9 @@ impl App {
                 self.chat_widget
                     .open_workflow_agent_detail(run_id, agent_index);
             }
+            AppEvent::OpenPsProcessOutput { key } => {
+                self.chat_widget.open_ps_process_output(&key);
+            }
             AppEvent::OpenMarketplaceAddPrompt => {
                 self.chat_widget.open_marketplace_add_prompt();
             }
