@@ -30,6 +30,12 @@ impl ChatWidget {
                     patch_approval_request_from_params(params),
                 );
             }
+            ServerRequest::ExtensionToolRequestApproval { params, .. } => {
+                self.on_extension_tool_approval_request(
+                    id,
+                    extension_tool_approval_request_from_params(params),
+                );
+            }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
                 self.on_elicitation_request(request_id, params);
             }

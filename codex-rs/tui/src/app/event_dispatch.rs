@@ -2231,6 +2231,32 @@ impl App {
                         self.keymap.pager.clone(),
                     ));
                 }
+                ApprovalRequest::ExtensionTool(request) => {
+                    let _ = tui.enter_alt_screen();
+                    let mut lines = Vec::new();
+                    if let Some(thread_label) = request.thread_label {
+                        lines.push(Line::from(vec!["Thread: ".into(), thread_label.bold()]));
+                        lines.push(Line::from(""));
+                    }
+                    lines.extend(
+                        request
+                            .question
+                            .lines()
+                            .map(|line| Line::from(line.to_string())),
+                    );
+                    let title = if request.header.eq_ignore_ascii_case("workflow")
+                        || request.tool_name.eq_ignore_ascii_case("workflow")
+                    {
+                        "W O R K F L O W".to_string()
+                    } else {
+                        "A P P R O V A L".to_string()
+                    };
+                    self.overlay = Some(Overlay::new_static_with_renderables(
+                        vec![Box::new(Paragraph::new(lines).wrap(Wrap { trim: false }))],
+                        title,
+                        self.keymap.pager.clone(),
+                    ));
+                }
                 ApprovalRequest::Exec(request) => {
                     let _ = tui.enter_alt_screen();
                     let full_cmd = strip_bash_lc_and_escape(&request.command);

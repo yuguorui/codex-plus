@@ -32,6 +32,7 @@ use codex_otel::ToolDecisionSource;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::approvals::ExecPolicyAmendment;
+use codex_protocol::approvals::ExtensionToolApprovalRequestEvent;
 use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::approvals::NetworkApprovalProtocol;
 use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
@@ -202,10 +203,40 @@ pub(crate) enum ApprovalAction {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
+pub(crate) struct ExtensionToolApprovalKey {
+    pub(crate) environment_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) scope_key: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum ApprovalCacheKey {
     ExecCommand(UnifiedExecApprovalKey),
     ApplyPatch(ApplyPatchApprovalKey),
+    ExtensionTool(ExtensionToolApprovalKey),
+}
+
+fn extension_tool_approval_scope(tool_name: &str, action: &serde_json::Value) -> (String, String) {
+    let origin = action.get("origin").and_then(serde_json::Value::as_str);
+    if origin != Some("inline")
+        && let Some(name) = action
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        return (format!("workflow:{name}"), format!("workflow `{name}`"));
+    }
+    if let Some(sha) = action
+        .get("definitionSha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())
+    {
+        return (format!("workflow-sha:{sha}"), "this workflow".to_string());
+    }
+    (format!("tool:{tool_name}"), tool_name.to_string())
 }
 
 impl ApprovalAction {
@@ -354,10 +385,22 @@ impl ApprovalAction {
                 additional_permissions: additional_permissions.clone(),
             })],
             Self::McpToolCall { .. }
-            | Self::ExtensionTool { .. }
             | Self::NetworkAccess { .. }
             | Self::RequestPermissions { .. }
             | Self::WriteStdin { .. } => Vec::new(),
+            Self::ExtensionTool {
+                environment_id,
+                tool_name,
+                action,
+                ..
+            } => {
+                let (scope_key, _) = extension_tool_approval_scope(tool_name, action);
+                vec![ApprovalCacheKey::ExtensionTool(ExtensionToolApprovalKey {
+                    environment_id: environment_id.clone(),
+                    tool_name: tool_name.clone(),
+                    scope_key,
+                })]
+            }
             Self::ApplyPatch {
                 environment_id,
                 files,
@@ -793,7 +836,9 @@ impl Session {
                 self,
                 ctx.review_context.turn(),
                 &ctx.call_id,
+                &ctx.tool_name.name,
                 &request,
+                /*allow_for_session_label*/ None,
             )
             .await,
             source: ApprovalResolutionSource::User,
@@ -1152,14 +1197,27 @@ impl Session {
                 )
                 .await;
             }
-            ApprovalAction::ExtensionTool { prompt, .. } => {
-                request_extension_tool_user_decision(
-                    self,
-                    ctx.review_context.turn(),
-                    &ctx.call_id,
-                    prompt,
-                )
-                .await
+            ApprovalAction::ExtensionTool {
+                tool_name,
+                prompt,
+                action: action_payload,
+                ..
+            } => {
+                let (_, allow_for_session_label) =
+                    extension_tool_approval_scope(tool_name, action_payload);
+                let ask = || async {
+                    request_extension_tool_user_decision(
+                        self,
+                        ctx.review_context.turn(),
+                        &ctx.call_id,
+                        tool_name,
+                        prompt,
+                        Some(allow_for_session_label.clone()),
+                    )
+                    .await
+                };
+                with_cached_approval(&self.services, "extension_tool", action.cache_keys(), ask)
+                    .await
             }
             ApprovalAction::NetworkAccess {
                 environment_id,
@@ -1202,68 +1260,35 @@ async fn request_extension_tool_user_decision(
     session: &Session,
     turn: &TurnContext,
     call_id: &str,
+    tool_name: &str,
     request: &ToolApprovalRequest,
+    allow_for_session_label: Option<String>,
 ) -> ReviewDecision {
-    let response = session
-        .request_user_input(
+    let decision = session
+        .request_extension_tool_approval_event(
             turn,
-            call_id.to_string(),
-            codex_protocol::request_user_input::RequestUserInputArgs {
-                questions: vec![
-                    codex_protocol::request_user_input::RequestUserInputQuestion {
-                        id: request.id.clone(),
-                        header: request.header.clone(),
-                        question: request.question.clone(),
-                        is_other: true,
-                        is_secret: false,
-                        options: Some(vec![
-                            codex_protocol::request_user_input::RequestUserInputQuestionOption {
-                                label: request.approve_label.clone(),
-                                description: "Approve this extension action.".to_string(),
-                            },
-                            codex_protocol::request_user_input::RequestUserInputQuestionOption {
-                                label: request.deny_label.clone(),
-                                description: "Do not perform this extension action.".to_string(),
-                            },
-                        ]),
-                    },
-                ],
-                is_blocking: true,
-                auto_resolution_ms: None,
+            ExtensionToolApprovalRequestEvent {
+                call_id: call_id.to_string(),
+                turn_id: turn.sub_id.clone(),
+                tool_name: tool_name.to_string(),
+                header: request.header.clone(),
+                question: request.question.clone(),
+                approve_label: request.approve_label.clone(),
+                deny_label: request.deny_label.clone(),
+                allow_for_session_label,
             },
         )
         .await;
-    let Some(answer) = response
-        .as_ref()
-        .and_then(|response| response.answers.get(&request.id))
-    else {
-        return ReviewDecision::Abort;
-    };
-    if answer
-        .answers
-        .iter()
-        .any(|answer| answer == &request.approve_label)
-    {
-        return ReviewDecision::Approved;
-    }
-    let rejection = answer
-        .answers
-        .iter()
-        .map(|answer| answer.trim())
-        .filter(|answer| !answer.is_empty() && *answer != request.deny_label.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !rejection.is_empty() {
-        return ReviewDecision::denied(truncate_rejection_message(&rejection));
-    }
-    if answer
-        .answers
-        .iter()
-        .any(|answer| answer == &request.deny_label)
-    {
-        ReviewDecision::denied("rejected by user")
-    } else {
-        ReviewDecision::Abort
+    match decision {
+        ReviewDecision::Denied { rejection } => {
+            let rejection = rejection.trim();
+            if rejection.is_empty() {
+                ReviewDecision::denied("rejected by user")
+            } else {
+                ReviewDecision::denied(truncate_rejection_message(rejection))
+            }
+        }
+        other => other,
     }
 }
 

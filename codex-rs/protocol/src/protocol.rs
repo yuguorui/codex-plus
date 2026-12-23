@@ -96,6 +96,7 @@ pub use crate::approvals::ApplyPatchApprovalRequestEvent;
 pub use crate::approvals::ElicitationAction;
 pub use crate::approvals::ExecApprovalRequestEvent;
 pub use crate::approvals::ExecPolicyAmendment;
+pub use crate::approvals::ExtensionToolApprovalRequestEvent;
 pub use crate::approvals::GuardianAssessmentAction;
 pub use crate::approvals::GuardianAssessmentDecisionSource;
 pub use crate::approvals::GuardianAssessmentEvent;
@@ -848,6 +849,15 @@ pub enum Op {
     #[debug("CancelPatchApproval {{ id: {id:?}, turn_id: {turn_id:?} }}")]
     CancelPatchApproval { id: String, turn_id: String },
 
+    /// Approve or deny an extension tool call (such as a dynamic workflow).
+    #[debug("ExtensionToolApproval {{ id: {id:?}, decision: {} }}", decision.to_opaque_string())]
+    ExtensionToolApproval {
+        /// The call id of the extension tool approval request.
+        id: String,
+        /// The user's decision in response to the request.
+        decision: ReviewDecision,
+    },
+
     /// Resolve an MCP elicitation request.
     #[debug("ResolveElicitation {{ request_id: {request_id:?}, decision: {decision:?} }}")]
     ResolveElicitation {
@@ -1133,6 +1143,7 @@ impl Op {
             Self::InterAgentCommunication { .. } => "inter_agent_communication",
             Self::ExecApproval { .. } => "exec_approval",
             Self::PatchApproval { .. } | Self::CancelPatchApproval { .. } => "patch_approval",
+            Self::ExtensionToolApproval { .. } => "extension_tool_approval",
             Self::ResolveElicitation { .. } => "resolve_elicitation",
             Self::DynamicToolResponse { .. } | Self::DynamicToolResult { .. } => {
                 "dynamic_tool_response"
@@ -1717,6 +1728,9 @@ pub enum EventMsg {
     ElicitationAbandoned(ElicitationAbandonedEvent),
 
     ApplyPatchApprovalRequest(ApplyPatchApprovalRequestEvent),
+
+    /// Request user approval before running an extension tool (such as a dynamic workflow).
+    ExtensionToolApprovalRequest(ExtensionToolApprovalRequestEvent),
 
     /// Structured lifecycle event for a guardian-reviewed approval request.
     GuardianAssessment(GuardianAssessmentEvent),

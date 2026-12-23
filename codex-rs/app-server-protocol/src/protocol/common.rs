@@ -2071,6 +2071,12 @@ server_request_definitions! {
         response: v2::FileChangeRequestApprovalResponse,
     },
 
+    /// Request approval from the user before running an extension tool (such as a dynamic workflow).
+    ExtensionToolRequestApproval => "item/extensionTool/requestApproval" {
+        params: v2::ExtensionToolRequestApprovalParams,
+        response: v2::ExtensionToolRequestApprovalResponse,
+    },
+
     /// EXPERIMENTAL - Request input from the user for a tool call.
     ToolRequestUserInput => "item/tool/requestUserInput" {
         params: v2::ToolRequestUserInputParams,

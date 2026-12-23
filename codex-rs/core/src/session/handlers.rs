@@ -1076,6 +1076,17 @@ pub(super) async fn submission_loop(
                     sess.notify_approval(&id, decision).await;
                     false
                 }
+                Op::ExtensionToolApproval {
+                    id,
+                    decision: ReviewDecision::Abort,
+                } => {
+                    cancel_patch_approval(&sess, &id, /*expected_turn_id*/ None).await;
+                    false
+                }
+                Op::ExtensionToolApproval { id, decision } => {
+                    sess.notify_approval(&id, decision).await;
+                    false
+                }
                 Op::DynamicToolResponse { id, response } => {
                     dynamic_tool_response(&sess, id, DynamicToolCallResult::ContentItems(response)).await;
                     false

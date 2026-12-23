@@ -172,6 +172,9 @@ export type { ExperimentalFeatureListParams } from "./ExperimentalFeatureListPar
 export type { ExperimentalFeatureListResponse } from "./ExperimentalFeatureListResponse";
 export type { ExperimentalFeatureStage } from "./ExperimentalFeatureStage";
 export type { ExperimentalFeatureState } from "./ExperimentalFeatureState";
+export type { ExtensionToolApprovalDecision } from "./ExtensionToolApprovalDecision";
+export type { ExtensionToolRequestApprovalParams } from "./ExtensionToolRequestApprovalParams";
+export type { ExtensionToolRequestApprovalResponse } from "./ExtensionToolRequestApprovalResponse";
 export type { ExternalAgentConfigDetectParams } from "./ExternalAgentConfigDetectParams";
 export type { ExternalAgentConfigDetectResponse } from "./ExternalAgentConfigDetectResponse";
 export type { ExternalAgentConfigImportCompletedNotification } from "./ExternalAgentConfigImportCompletedNotification";

@@ -525,6 +525,9 @@ async fn run_turn(thread: &CodexThread, thread_id: &str, prompt: String) -> anyh
             EventMsg::ApplyPatchApprovalRequest(_) => {
                 bail!("turn requested patch approval");
             }
+            EventMsg::ExtensionToolApprovalRequest(_) => {
+                bail!("turn requested extension tool approval");
+            }
             EventMsg::RequestPermissions(_) => {
                 bail!("turn requested permissions");
             }
