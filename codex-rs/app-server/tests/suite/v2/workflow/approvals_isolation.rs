@@ -205,17 +205,18 @@ async fn assert_workflow_user_rejection(
         mcp.read_stream_until_request_message(),
     )
     .await??;
-    let ServerRequest::ToolRequestUserInput { request_id, params } = request else {
+    let ServerRequest::ExtensionToolRequestApproval { request_id, params } = request else {
         anyhow::bail!("expected Workflow approval request, got {request:?}");
     };
     assert_eq!(params.thread_id, thread.id);
     assert_eq!(params.turn_id, turn.id);
     assert_eq!(params.item_id, WORKFLOW_CALL_ID);
-    assert_eq!(params.questions.len(), 1);
-    let question = &params.questions[0];
-    assert_eq!(question.header, "Workflow");
-    assert!(question.is_other);
-    let artifact_reference = question
+    assert_eq!(params.tool_name, "Workflow");
+    assert_eq!(params.header, "Workflow");
+    assert_eq!(params.approve_label, "Run workflow");
+    assert_eq!(params.deny_label, "Cancel");
+    assert!(params.allow_for_session_label.is_some());
+    let artifact_reference = params
         .question
         .split_whitespace()
         .find(|value| value.starts_with("codex://workflow-approval/"))
@@ -271,22 +272,11 @@ async fn assert_workflow_user_rejection(
     assert!(permissions["approvalPolicy"].is_string());
     assert!(permissions["approvalReviewMode"].is_string());
     assert!(permissions["permissionProfile"].is_object());
-    assert_eq!(
-        question
-            .options
-            .as_ref()
-            .context("Workflow approval options")?
-            .iter()
-            .map(|option| option.label.as_str())
-            .collect::<Vec<_>>(),
-        vec!["Run workflow", "Cancel"]
-    );
     mcp.send_response(
         request_id,
         json!({
-            "answers": {
-                (question.id.clone()): { "answers": [rejection_reason] }
-            }
+            "decision": "decline",
+            "reason": rejection_reason,
         }),
     )
     .await?;

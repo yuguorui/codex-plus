@@ -37,6 +37,7 @@ use crate::render::renderable::Renderable;
 use codex_app_server_protocol::AdditionalPermissionProfile;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
 use codex_app_server_protocol::CommandExecutionApprovalKind;
+use codex_app_server_protocol::ExtensionToolApprovalDecision;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileSystemAccessMode;
 use codex_app_server_protocol::FileSystemPath;
@@ -72,6 +73,7 @@ pub(crate) enum ApprovalRequest {
     Exec(ExecApprovalRequest),
     Permissions(PermissionsApprovalRequest),
     ApplyPatch(ApplyPatchApprovalRequest),
+    ExtensionTool(ExtensionToolApprovalRequest),
     McpElicitation(McpElicitationApprovalRequest),
 }
 
@@ -128,6 +130,19 @@ pub(crate) struct ApplyPatchApprovalRequest {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ExtensionToolApprovalRequest {
+    pub thread_id: ThreadId,
+    pub thread_label: Option<String>,
+    pub id: String,
+    pub tool_name: String,
+    pub header: String,
+    pub question: String,
+    pub approve_label: String,
+    pub deny_label: String,
+    pub allow_for_session_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct McpElicitationApprovalRequest {
     pub has_required_fields: bool,
     pub thread_id: ThreadId,
@@ -144,7 +159,7 @@ impl ApprovalRequest {
     ) -> crate::terminal_program_status::ProgramStatusKind {
         use crate::terminal_program_status::ProgramStatusKind;
         match self {
-            Self::Exec(_) | Self::Permissions(_) | Self::ApplyPatch(_) => {
+            Self::Exec(_) | Self::Permissions(_) | Self::ApplyPatch(_) | Self::ExtensionTool(_) => {
                 ProgramStatusKind::Permission
             }
             Self::McpElicitation(_) => ProgramStatusKind::Question,
@@ -156,6 +171,7 @@ impl ApprovalRequest {
             ApprovalRequest::Exec(request) => request.thread_id,
             ApprovalRequest::Permissions(request) => request.thread_id,
             ApprovalRequest::ApplyPatch(request) => request.thread_id,
+            ApprovalRequest::ExtensionTool(request) => request.thread_id,
             ApprovalRequest::McpElicitation(request) => request.thread_id,
         }
     }
@@ -165,6 +181,7 @@ impl ApprovalRequest {
             ApprovalRequest::Exec(request) => request.thread_label.as_deref(),
             ApprovalRequest::Permissions(request) => request.thread_label.as_deref(),
             ApprovalRequest::ApplyPatch(request) => request.thread_label.as_deref(),
+            ApprovalRequest::ExtensionTool(request) => request.thread_label.as_deref(),
             ApprovalRequest::McpElicitation(request) => request.thread_label.as_deref(),
         }
     }
@@ -185,6 +202,10 @@ impl ApprovalRequest {
             (
                 ApprovalRequest::ApplyPatch(request),
                 ResolvedAppServerRequest::FileChangeApproval { thread_id, id },
+            ) => request.thread_id.to_string() == *thread_id && request.id == *id,
+            (
+                ApprovalRequest::ExtensionTool(request),
+                ResolvedAppServerRequest::ExtensionToolApproval { thread_id, id },
             ) => request.thread_id.to_string() == *thread_id && request.id == *id,
             (
                 ApprovalRequest::McpElicitation(request),
@@ -319,6 +340,16 @@ impl ApprovalOverlay {
                 patch_options(approval_keymap),
                 "Would you like to make the following edits?".to_string(),
             ),
+            ApprovalRequest::ExtensionTool(request) => (
+                extension_tool_options(request, approval_keymap),
+                if request.header.eq_ignore_ascii_case("workflow")
+                    || request.tool_name.eq_ignore_ascii_case("workflow")
+                {
+                    "Would you like to run the following workflow?".to_string()
+                } else {
+                    format!("Would you like to run {}?", request.header)
+                },
+            ),
             ApprovalRequest::McpElicitation(request) => (
                 elicitation_options(approval_keymap, request.has_required_fields),
                 format!(
@@ -389,6 +420,16 @@ impl ApprovalOverlay {
                     self.handle_patch_decision(&request.id, decision.clone());
                 }
                 (
+                    ApprovalRequest::ExtensionTool(request),
+                    ApprovalDecision::ExtensionTool(decision),
+                ) => {
+                    self.handle_extension_tool_decision(
+                        &request.id,
+                        *decision,
+                        /*reason*/ None,
+                    );
+                }
+                (
                     ApprovalRequest::McpElicitation(request),
                     ApprovalDecision::McpElicitation(decision),
                 ) => {
@@ -419,6 +460,7 @@ impl ApprovalOverlay {
                 ApprovalRequest::Exec(request) => request.network_approval_context.as_ref(),
                 ApprovalRequest::Permissions(_)
                 | ApprovalRequest::ApplyPatch(_)
+                | ApprovalRequest::ExtensionTool(_)
                 | ApprovalRequest::McpElicitation(_) => None,
             };
             let subject = if let Some(network_approval_context) = network_approval_context {
@@ -487,6 +529,23 @@ impl ApprovalOverlay {
             .patch_approval(thread_id, id.to_string(), decision);
     }
 
+    fn handle_extension_tool_decision(
+        &self,
+        id: &str,
+        decision: ExtensionToolApprovalDecision,
+        reason: Option<String>,
+    ) {
+        let Some(thread_id) = self
+            .current_request
+            .as_ref()
+            .map(ApprovalRequest::thread_id)
+        else {
+            return;
+        };
+        self.app_event_tx
+            .extension_tool_approval(thread_id, id.to_string(), decision, reason);
+    }
+
     fn handle_elicitation_decision(
         &self,
         server_name: &str,
@@ -541,6 +600,13 @@ impl ApprovalOverlay {
                 }
                 ApprovalRequest::ApplyPatch(request) => {
                     self.handle_patch_decision(&request.id, FileChangeApprovalDecision::Cancel);
+                }
+                ApprovalRequest::ExtensionTool(request) => {
+                    self.handle_extension_tool_decision(
+                        &request.id,
+                        ExtensionToolApprovalDecision::Cancel,
+                        /*reason*/ None,
+                    );
                 }
                 ApprovalRequest::McpElicitation(request) => {
                     self.handle_elicitation_decision(
@@ -806,6 +872,23 @@ fn build_header(request: &ApprovalRequest) -> Box<dyn Renderable> {
             Box::new(crate::terminal_hyperlinks::HyperlinkText::new(header))
         }
         ApprovalRequest::ApplyPatch(request) => super::apply_patch_header::build_header(request),
+        ApprovalRequest::ExtensionTool(request) => {
+            let mut lines = Vec::new();
+            if let Some(thread_label) = &request.thread_label {
+                lines.push(Line::from(vec![
+                    "Thread: ".into(),
+                    thread_label.clone().bold(),
+                ]));
+                lines.push(Line::from(""));
+            }
+            lines.extend(
+                request
+                    .question
+                    .lines()
+                    .map(|line| Line::from(line.to_string())),
+            );
+            Box::new(crate::terminal_hyperlinks::HyperlinkText::new(lines))
+        }
         ApprovalRequest::McpElicitation(request) => {
             let mut lines = Vec::new();
             if let Some(thread_label) = &request.thread_label {
@@ -836,6 +919,7 @@ fn build_header(request: &ApprovalRequest) -> Box<dyn Renderable> {
 enum ApprovalDecision {
     Command(CommandExecutionApprovalDecision),
     FileChange(FileChangeApprovalDecision),
+    ExtensionTool(ExtensionToolApprovalDecision),
     Permissions(PermissionsDecision),
     McpElicitation(McpServerElicitationAction),
 }
@@ -1080,6 +1164,54 @@ fn patch_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
             shortcuts: keymap.decline.clone(),
         },
     ]
+}
+
+fn extension_tool_options(
+    request: &ExtensionToolApprovalRequest,
+    keymap: &ApprovalKeymap,
+) -> Vec<ApprovalOption> {
+    let approve_label = if request.approve_label.trim().is_empty() {
+        "Yes, proceed".to_string()
+    } else {
+        request.approve_label.clone()
+    };
+    let mut options = vec![ApprovalOption {
+        label: approve_label,
+        decision: ApprovalDecision::ExtensionTool(ExtensionToolApprovalDecision::Accept),
+        shortcuts: keymap.approve.clone(),
+    }];
+    if let Some(scope) = request
+        .allow_for_session_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+    {
+        options.push(ApprovalOption {
+            label: format!("Yes, and don't ask again for {scope} in this session"),
+            decision: ApprovalDecision::ExtensionTool(
+                ExtensionToolApprovalDecision::AcceptForSession,
+            ),
+            shortcuts: keymap.approve_for_session.clone(),
+        });
+    }
+    let decline_label = if !request.deny_label.trim().is_empty()
+        && !request.deny_label.eq_ignore_ascii_case("cancel")
+    {
+        request.deny_label.clone()
+    } else {
+        "No, continue without running it".to_string()
+    };
+    options.push(ApprovalOption {
+        label: decline_label,
+        decision: ApprovalDecision::ExtensionTool(ExtensionToolApprovalDecision::Decline),
+        shortcuts: keymap.deny.clone(),
+    });
+    options.push(ApprovalOption {
+        label: "No, and tell Codex what to do differently".to_string(),
+        decision: ApprovalDecision::ExtensionTool(ExtensionToolApprovalDecision::Cancel),
+        shortcuts: keymap.decline.clone(),
+    });
+    options
 }
 
 fn permissions_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
@@ -1525,6 +1657,7 @@ mod tests {
                 ApprovalRequest::Permissions(request) => request.reason = Some(url.into()),
                 ApprovalRequest::McpElicitation(request) => request.message = url.into(),
                 ApprovalRequest::ApplyPatch(request) => request.reason = Some(url.into()),
+                ApprovalRequest::ExtensionTool(request) => request.question = url.into(),
             }
             let header = build_header(&request);
             let area = Rect::new(0, 0, 32, header.desired_height(/*width*/ 32));
@@ -2708,6 +2841,68 @@ mod tests {
             }
         }
         assert_eq!(decision, Some(CommandExecutionApprovalDecision::Accept));
+    }
+
+    #[test]
+    fn extension_tool_approval_renders_workflow_prompt_and_routes_shortcuts() {
+        let make_workflow_request = || {
+            ApprovalRequest::ExtensionTool(ExtensionToolApprovalRequest {
+                thread_id: ThreadId::new(),
+                thread_label: None,
+                id: "call-wf-1".to_string(),
+                tool_name: "Workflow".to_string(),
+                header: "Workflow".to_string(),
+                question: "Run workflow `deploy-staging`?\nPreview: echo ok".to_string(),
+                approve_label: "Run workflow".to_string(),
+                deny_label: "Cancel".to_string(),
+                allow_for_session_label: Some("workflow `deploy-staging`".to_string()),
+            })
+        };
+
+        for (key, expected) in [
+            (KeyCode::Char('y'), ExtensionToolApprovalDecision::Accept),
+            (
+                KeyCode::Char('a'),
+                ExtensionToolApprovalDecision::AcceptForSession,
+            ),
+            (KeyCode::Char('d'), ExtensionToolApprovalDecision::Decline),
+            (KeyCode::Char('n'), ExtensionToolApprovalDecision::Cancel),
+            (KeyCode::Esc, ExtensionToolApprovalDecision::Cancel),
+        ] {
+            let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
+            let tx = AppEventSender::new(tx_raw);
+            let mut view = make_overlay(make_workflow_request(), tx, Features::with_defaults());
+            let rendered = render_overlay_lines(&view, /*width*/ 80);
+            assert!(rendered.contains("Would you like to run the following workflow?"));
+            assert!(rendered.contains("Run workflow `deploy-staging`?"));
+            assert!(rendered.contains("Run workflow"));
+            assert!(rendered.contains(
+                "Yes, and don't ask again for workflow `deploy-staging` in this session"
+            ));
+
+            view.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
+            assert!(view.is_complete());
+
+            let mut received = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let AppEvent::SubmitThreadOp {
+                    op:
+                        Op::ExtensionToolApproval {
+                            id,
+                            decision,
+                            reason,
+                        },
+                    ..
+                } = ev
+                {
+                    assert_eq!(id, "call-wf-1");
+                    assert_eq!(reason, None);
+                    received = Some(decision);
+                    break;
+                }
+            }
+            assert_eq!(received, Some(expected));
+        }
     }
 }
 

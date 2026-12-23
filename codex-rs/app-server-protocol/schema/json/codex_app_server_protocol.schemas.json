@@ -3333,6 +3333,105 @@
       "title": "ExecCommandApprovalResponse",
       "type": "object"
     },
+    "ExtensionToolApprovalDecision": {
+      "oneOf": [
+        {
+          "description": "Run the extension tool once.",
+          "enum": [
+            "accept"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Run the extension tool and remember approval for this scope in the current session.",
+          "enum": [
+            "acceptForSession"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Decline the extension tool call without aborting the turn.",
+          "enum": [
+            "decline"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Decline and interrupt the turn.",
+          "enum": [
+            "cancel"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ExtensionToolRequestApprovalParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "allowForSessionLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approveLabel": {
+          "type": "string"
+        },
+        "denyLabel": {
+          "type": "string"
+        },
+        "header": {
+          "type": "string"
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toolName": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approveLabel",
+        "denyLabel",
+        "header",
+        "itemId",
+        "question",
+        "threadId",
+        "toolName",
+        "turnId"
+      ],
+      "title": "ExtensionToolRequestApprovalParams",
+      "type": "object"
+    },
+    "ExtensionToolRequestApprovalResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "decision": {
+          "$ref": "#/definitions/ExtensionToolApprovalDecision"
+        },
+        "reason": {
+          "description": "Optional user-supplied rejection reason when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "decision"
+      ],
+      "title": "ExtensionToolRequestApprovalResponse",
+      "type": "object"
+    },
     "FileChange": {
       "oneOf": [
         {
@@ -6786,6 +6885,31 @@
             "params"
           ],
           "title": "Item/fileChange/requestApprovalRequest",
+          "type": "object"
+        },
+        {
+          "description": "Request approval from the user before running an extension tool (such as a dynamic workflow).",
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "item/extensionTool/requestApproval"
+              ],
+              "title": "Item/extensionTool/requestApprovalRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ExtensionToolRequestApprovalParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Item/extensionTool/requestApprovalRequest",
           "type": "object"
         },
         {

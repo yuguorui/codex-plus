@@ -24,6 +24,9 @@ use codex_app_server_protocol::DynamicToolCallParams;
 use codex_app_server_protocol::EnvironmentConnectionNotification;
 use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::ExecPolicyAmendment as V2ExecPolicyAmendment;
+use codex_app_server_protocol::ExtensionToolApprovalDecision;
+use codex_app_server_protocol::ExtensionToolRequestApprovalParams;
+use codex_app_server_protocol::ExtensionToolRequestApprovalResponse;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::FileChangeRequestApprovalResponse;
@@ -676,6 +679,39 @@ pub(crate) async fn apply_bespoke_event_handling(
                 on_file_change_request_approval_response(
                     item_id,
                     event.turn_id,
+                    pending_request_id,
+                    rx,
+                    conversation,
+                    thread_state.clone(),
+                    permission_guard,
+                )
+                .await;
+            });
+        }
+        EventMsg::ExtensionToolApprovalRequest(event) => {
+            let permission_guard = thread_watch_manager
+                .note_permission_requested(&conversation_id.to_string())
+                .await;
+            let item_id = event.call_id.clone();
+
+            let params = ExtensionToolRequestApprovalParams {
+                thread_id: conversation_id.to_string(),
+                turn_id: event.turn_id.clone(),
+                item_id: item_id.clone(),
+                tool_name: event.tool_name,
+                header: event.header,
+                question: event.question,
+                approve_label: event.approve_label,
+                deny_label: event.deny_label,
+                allow_for_session_label: event.allow_for_session_label,
+            };
+            let (pending_request_id, rx) = outgoing
+                .send_request(ServerRequestPayload::ExtensionToolRequestApproval(params))
+                .await;
+            let responses = thread_state.lock().await.response_tasks.clone();
+            responses.spawn(async move {
+                on_extension_tool_request_approval_response(
+                    item_id,
                     pending_request_id,
                     rx,
                     conversation,
@@ -2052,6 +2088,68 @@ async fn on_file_change_request_approval_response(
     };
     if let Err(err) = codex.submit(op).await {
         error!("failed to submit PatchApproval: {err}");
+    }
+}
+
+fn map_extension_tool_approval_decision(
+    response: ExtensionToolRequestApprovalResponse,
+) -> ReviewDecision {
+    match response.decision {
+        ExtensionToolApprovalDecision::Accept => ReviewDecision::Approved,
+        ExtensionToolApprovalDecision::AcceptForSession => ReviewDecision::ApprovedForSession,
+        ExtensionToolApprovalDecision::Decline => {
+            let reason = response
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("rejected by user");
+            ReviewDecision::denied(reason)
+        }
+        ExtensionToolApprovalDecision::Cancel => ReviewDecision::Abort,
+    }
+}
+
+async fn on_extension_tool_request_approval_response(
+    item_id: String,
+    pending_request_id: RequestId,
+    receiver: oneshot::Receiver<ClientRequestResult>,
+    codex: Arc<CodexThread>,
+    thread_state: Arc<Mutex<ThreadState>>,
+    permission_guard: ThreadWatchActiveGuard,
+) {
+    let response = receiver.await;
+    resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await;
+    drop(permission_guard);
+    let decision = match response {
+        Ok(Ok(value)) => {
+            match serde_json::from_value::<ExtensionToolRequestApprovalResponse>(value) {
+                Ok(response) => map_extension_tool_approval_decision(response),
+                Err(err) => {
+                    error!("failed to deserialize ExtensionToolRequestApprovalResponse: {err}");
+                    ReviewDecision::denied("approval request failed")
+                }
+            }
+        }
+        Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
+        Ok(Err(err)) => {
+            error!("request failed with client error: {err:?}");
+            ReviewDecision::denied("approval request failed")
+        }
+        Err(err) => {
+            error!("request failed: {err:?}");
+            ReviewDecision::denied("approval request failed")
+        }
+    };
+
+    if let Err(err) = codex
+        .submit(Op::ExtensionToolApproval {
+            id: item_id,
+            decision,
+        })
+        .await
+    {
+        error!("failed to submit ExtensionToolApproval: {err}");
     }
 }
 
