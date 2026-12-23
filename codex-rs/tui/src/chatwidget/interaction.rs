@@ -67,6 +67,15 @@ impl ChatWidget {
         self.bottom_pane.handle_composer_mouse(event)
     }
 
+    pub(crate) fn handle_active_view_mouse(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+        copy_on_select: bool,
+    ) -> bool {
+        self.bottom_pane
+            .handle_active_view_mouse(event, copy_on_select)
+    }
+
     /// Snapshot the paste target without changing pending submissions. Unlike mouse paste,
     /// a keyboard paste may replace a composer selection or complete an active popup.
     pub(crate) fn clipboard_paste_target(
