@@ -66,7 +66,8 @@ const MAX_PS_OUTPUT_LINES: usize = 1_000;
 const MAX_RECENT_EXITED: usize = 16;
 const MIN_OUTPUT_BODY_ROWS: u16 = 6;
 const MAX_OUTPUT_BODY_ROWS: u16 = 20;
-const MAX_CMD_HEADER_ROWS: u16 = 6;
+const DEFAULT_MAX_CMD_HEADER_ROWS: u16 = 6;
+const FALLBACK_SCREEN_HEIGHT: u16 = 24;
 const FOOTER_ROWS: u16 = 2;
 const WHEEL_SCROLL_LINES: usize = 3;
 
@@ -437,7 +438,7 @@ impl PsSharedState {
             initial_selected_idx: selected,
             is_searchable: total_items > 8,
             search_placeholder: Some("Search background processes".to_string()),
-            row_display: SelectionRowDisplay::Wrapped,
+            row_display: SelectionRowDisplay::SingleLine,
             ..Default::default()
         }
     }
@@ -529,6 +530,8 @@ struct PsOutputView {
     notice: watch::Receiver<CopyNotice>,
     scroll_offset: Cell<usize>,
     follow: Cell<bool>,
+    command_expanded: Cell<bool>,
+    command_can_expand: Cell<bool>,
     last_body_height: Cell<usize>,
     last_total_wrapped: Cell<usize>,
     view_area: Cell<Rect>,
@@ -557,6 +560,8 @@ impl PsOutputView {
             notice,
             scroll_offset: Cell::new(0),
             follow: Cell::new(true),
+            command_expanded: Cell::new(false),
+            command_can_expand: Cell::new(false),
             last_body_height: Cell::new(usize::from(MIN_OUTPUT_BODY_ROWS)),
             last_total_wrapped: Cell::new(0),
             view_area: Cell::new(Rect::default()),
@@ -597,6 +602,8 @@ impl PsOutputView {
         self.selected_key = keys[next].clone();
         self.scroll_offset.set(0);
         self.follow.set(true);
+        self.command_expanded.set(false);
+        self.command_can_expand.set(false);
         self.clear_selection();
     }
 
@@ -699,21 +706,66 @@ impl PsOutputView {
         self.copy_text(record.command_display, "command".to_string());
     }
 
-    fn wrapped_command_lines(&self, record: &PsProcessRecord, width: u16) -> Vec<Line<'static>> {
-        let cmd = sanitize_single_line(&record.command_display);
-        let text = if cmd.is_empty() {
-            "(command unavailable)".to_string()
+    fn screen_height(&self, fallback_height: Option<u16>) -> u16 {
+        #[cfg(test)]
+        {
+            fallback_height.unwrap_or(FALLBACK_SCREEN_HEIGHT)
+        }
+        #[cfg(not(test))]
+        {
+            crossterm::terminal::size()
+                .map(|(_, rows)| rows)
+                .ok()
+                .filter(|&rows| rows > 0)
+                .or(fallback_height)
+                .unwrap_or(FALLBACK_SCREEN_HEIGHT)
+        }
+    }
+
+    fn max_cmd_header_rows(&self, fallback_height: Option<u16>) -> u16 {
+        if !self.command_expanded.get() {
+            return DEFAULT_MAX_CMD_HEADER_ROWS;
+        }
+        let screen_height = self.screen_height(fallback_height);
+        ((u32::from(screen_height) * 2) / 3).max(u32::from(DEFAULT_MAX_CMD_HEADER_ROWS)) as u16
+    }
+
+    fn toggle_command_expanded(&self) {
+        if self.command_expanded.get() {
+            self.command_expanded.set(false);
+        } else if self.command_can_expand.get() {
+            self.command_expanded.set(true);
+        }
+    }
+
+    fn wrapped_command_lines(
+        &self,
+        record: &PsProcessRecord,
+        width: u16,
+        max_rows: u16,
+    ) -> (Vec<Line<'static>>, bool) {
+        let normalized = record
+            .command_display
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let trimmed = normalized.trim();
+        let raw_lines: Vec<Line<'static>> = if trimmed.is_empty() {
+            vec![Line::from("(command unavailable)")]
         } else {
-            cmd
+            trimmed
+                .lines()
+                .map(|line| Line::from(line.to_string()))
+                .collect()
         };
         let prefix = "$ ";
         let indent = "  ";
         let wrap_width = usize::from(width.max(4))
             .saturating_sub(prefix.len())
             .max(1);
-        let wrapped = adaptive_wrap_lines([Line::from(text)], RtOptions::new(wrap_width));
+        let wrapped = adaptive_wrap_lines(raw_lines, RtOptions::new(wrap_width));
         let total = wrapped.len();
-        let max_rows = usize::from(MAX_CMD_HEADER_ROWS);
+        let can_expand = total > usize::from(DEFAULT_MAX_CMD_HEADER_ROWS);
+        let max_rows = usize::from(max_rows.max(1));
         let mut out = Vec::with_capacity(total.min(max_rows));
         for (idx, line) in wrapped.into_iter().take(max_rows).enumerate() {
             let lead = if idx == 0 { prefix } else { indent };
@@ -732,7 +784,7 @@ impl PsOutputView {
         if out.is_empty() {
             out.push(Line::from(vec![prefix.dim()]));
         }
-        out
+        (out, can_expand)
     }
 
     fn wrapped_output_lines(
@@ -886,6 +938,16 @@ impl PsOutputView {
         push_hint("f", if self.follow.get() { "pause" } else { "follow" });
         if total_processes > 1 {
             push_hint("←/→", "switch");
+        }
+        if self.command_expanded.get() || self.command_can_expand.get() {
+            push_hint(
+                "e",
+                if self.command_expanded.get() {
+                    "collapse"
+                } else {
+                    "expand"
+                },
+            );
         }
         if self.has_selection() {
             push_hint("c", "copy sel");
@@ -1056,6 +1118,11 @@ impl BottomPaneView for PsOutputView {
                 (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.scroll_up(half_page),
                 (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.scroll_down(half_page),
                 (KeyCode::Char('f'), KeyModifiers::NONE) => self.toggle_follow(),
+                (KeyCode::Char('e'), KeyModifiers::NONE) => {
+                    if key.kind == KeyEventKind::Press {
+                        self.toggle_command_expanded();
+                    }
+                }
                 (KeyCode::Char('g'), KeyModifiers::NONE) | (KeyCode::Home, _) => self.jump_top(),
                 (KeyCode::Char('G'), KeyModifiers::SHIFT | KeyModifiers::NONE)
                 | (KeyCode::End, _) => self.jump_bottom(),
@@ -1102,24 +1169,32 @@ impl BottomPaneView for PsOutputView {
 impl Renderable for PsOutputView {
     fn desired_height(&self, width: u16) -> u16 {
         let inner_width = popup_content_width(width).max(1);
+        let screen_height = self.screen_height(/*fallback_height*/ None);
+        let max_cmd_rows = self.max_cmd_header_rows(Some(screen_height));
         let (cmd_rows, content_rows) = self
             .snapshot_record()
             .map(|(record, _, _)| {
-                let cmd_rows = self.wrapped_command_lines(&record, inner_width).len();
+                let (cmd_lines, can_expand) =
+                    self.wrapped_command_lines(&record, inner_width, max_cmd_rows);
+                self.command_can_expand.set(can_expand);
                 let (wrapped, _) = self.wrapped_output_lines(&record, inner_width);
-                (cmd_rows, wrapped.len())
+                (cmd_lines.len(), wrapped.len())
             })
             .unwrap_or((1, 1));
         let header_rows = 1u16
-            .saturating_add(u16::try_from(cmd_rows).unwrap_or(MAX_CMD_HEADER_ROWS))
+            .saturating_add(u16::try_from(cmd_rows).unwrap_or(max_cmd_rows))
             .saturating_add(1);
-        let body_rows = u16::try_from(content_rows)
-            .unwrap_or(MAX_OUTPUT_BODY_ROWS)
-            .clamp(MIN_OUTPUT_BODY_ROWS, MAX_OUTPUT_BODY_ROWS);
-        body_rows
-            .saturating_add(header_rows)
+        let chrome_rows = header_rows
             .saturating_add(FOOTER_ROWS)
-            .saturating_add(menu_surface_padding_height())
+            .saturating_add(menu_surface_padding_height());
+        let max_body_rows = screen_height
+            .saturating_sub(chrome_rows)
+            .clamp(2, MAX_OUTPUT_BODY_ROWS);
+        let min_body_rows = MIN_OUTPUT_BODY_ROWS.min(max_body_rows);
+        let body_rows = u16::try_from(content_rows)
+            .unwrap_or(max_body_rows)
+            .clamp(min_body_rows, max_body_rows);
+        body_rows.saturating_add(chrome_rows)
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
@@ -1194,15 +1269,19 @@ impl Renderable for PsOutputView {
             title_line.render(header_row, buf);
         }
 
-        // Rows 1..: full wrapped command display (dynamically sized, capped so body stays visible).
+        // Rows 1..: wrapped command display (default up to 6 rows; press `e` to expand up to 2/3 screen height).
         let footer_height = if inner.height >= 5 { FOOTER_ROWS } else { 1 };
-        let cmd_lines = self.wrapped_command_lines(&record, inner.width);
+        let screen_cmd_cap = self.max_cmd_header_rows(Some(buf.area.height));
         let max_cmd_budget = inner
             .height
             .saturating_sub(1 + footer_height + 2)
-            .min(MAX_CMD_HEADER_ROWS);
+            .min(screen_cmd_cap)
+            .max(1);
+        let (cmd_lines, can_expand) =
+            self.wrapped_command_lines(&record, inner.width, max_cmd_budget);
+        self.command_can_expand.set(can_expand);
         let visible_cmd_rows = u16::try_from(cmd_lines.len())
-            .unwrap_or(MAX_CMD_HEADER_ROWS)
+            .unwrap_or(max_cmd_budget)
             .min(max_cmd_budget);
         for (idx, cmd_line) in cmd_lines
             .iter()
@@ -1624,16 +1703,16 @@ mod tests {
     #[tokio::test]
     async fn ps_command_opens_picker_and_streams_into_output_view_while_idle() {
         let (mut chat, _tx, mut rx, _op_rx) = make_chatwidget_manual_with_sender().await;
-        let long_cmd = "tail -f /var/log/my-service/production.log --lines=200 --retry";
+        let long_cmd = "tail -f /var/log/my-service/production.log --lines=200 --retry --follow=name --sleep-interval=1";
         chat.track_unified_exec_process_begin("call-bg", Some("77"), long_cmd);
         chat.on_exec_command_output_delta("call-bg", "booting...\n");
 
         chat.open_ps_view();
         assert_eq!(chat.bottom_pane.active_view_id(), Some(PS_LIST_VIEW_ID));
-        let list_rendered = render_view_to_string(&chat.bottom_pane, 90, 14);
+        let list_rendered = render_view_to_string(&chat.bottom_pane, 60, 14);
         assert!(
-            list_rendered.contains("--lines=200") && list_rendered.contains("--retry"),
-            "expected full command arguments in /ps picker, got:\n{list_rendered}"
+            list_rendered.contains("pid 77") && !list_rendered.contains("--sleep-interval=1"),
+            "expected /ps picker rows to stay single-line without wrapping, got:\n{list_rendered}"
         );
 
         // Pressing Enter on the picker emits OpenPsProcessOutput.
@@ -1653,7 +1732,14 @@ mod tests {
         assert!(!chat.bottom_pane.is_task_running());
         chat.on_exec_command_output_delta("call-bg", "ready on port 8080\n");
 
-        let rendered = render_view_to_string(&chat.bottom_pane, 90, 16);
+        let rendered = render_view_to_string(&chat.bottom_pane, 60, 16);
+        assert!(
+            rendered.contains("--lines=200")
+                && rendered.contains("--retry")
+                && rendered.contains("--follow=name")
+                && rendered.contains("interval=1"),
+            "expected full wrapped command in output view, got:\n{rendered}"
+        );
         assert!(rendered.contains("booting..."), "got:\n{rendered}");
         assert!(rendered.contains("ready on port 8080"), "got:\n{rendered}");
 
@@ -1705,5 +1791,57 @@ mod tests {
         let stopped = render_view_to_string(&chat.bottom_pane, 90, 14);
         assert!(stopped.contains("exited"), "got:\n{stopped}");
         assert!(stopped.contains("server started"), "got:\n{stopped}");
+    }
+
+    #[test]
+    fn ps_output_view_defaults_to_six_command_rows_and_toggles_expand_with_e() {
+        let state = PsState::default();
+        let multiline_cmd = (1..=30)
+            .map(|i| format!("echo step_{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.on_process_begin(
+            "303".to_string(),
+            "call-303".to_string(),
+            multiline_cmd,
+            PsProcessKind::Terminal,
+        );
+        state.on_output_delta("call-303", "live body output\n");
+
+        let (tx_raw, _rx) = unbounded_channel();
+        let tx = AppEventSender::new(tx_raw);
+        let mut view = PsOutputView::new(
+            Arc::clone(&state.shared),
+            "303".to_string(),
+            tx,
+            crate::keymap::RuntimeKeymap::default_list(),
+        );
+
+        // Default state caps command header at 6 rows and advertises `e expand`.
+        let collapsed = render_view_to_string(&view, 80, 30);
+        assert!(collapsed.contains("echo step_01"), "got:\n{collapsed}");
+        assert!(collapsed.contains("echo step_06"), "got:\n{collapsed}");
+        assert!(!collapsed.contains("echo step_07"), "got:\n{collapsed}");
+        assert!(collapsed.contains("…"), "got:\n{collapsed}");
+        assert!(collapsed.contains("expand"), "got:\n{collapsed}");
+        assert!(collapsed.contains("live body output"), "got:\n{collapsed}");
+
+        // Pressing `e` expands up to 2/3 of the 30-row screen (20 rows) and shows `collapse`.
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        let expanded = render_view_to_string(&view, 80, 30);
+        assert!(expanded.contains("echo step_01"), "got:\n{expanded}");
+        assert!(expanded.contains("echo step_15"), "got:\n{expanded}");
+        assert!(expanded.contains("echo step_20"), "got:\n{expanded}");
+        assert!(!expanded.contains("echo step_21"), "got:\n{expanded}");
+        assert!(expanded.contains("…"), "got:\n{expanded}");
+        assert!(expanded.contains("collapse"), "got:\n{expanded}");
+        assert!(expanded.contains("live body output"), "got:\n{expanded}");
+
+        // Pressing `e` again collapses back to 6 rows.
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        let recollapsed = render_view_to_string(&view, 80, 30);
+        assert!(recollapsed.contains("echo step_06"), "got:\n{recollapsed}");
+        assert!(!recollapsed.contains("echo step_07"), "got:\n{recollapsed}");
+        assert!(recollapsed.contains("expand"), "got:\n{recollapsed}");
     }
 }
