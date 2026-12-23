@@ -233,6 +233,7 @@ fn persisted_event_msg(
         | EventMsg::NetworkApprovalResolved { .. }
         | EventMsg::PermissionReplyError { .. }
         | EventMsg::ApplyPatchApprovalRequest(_)
+        | EventMsg::ExtensionToolApprovalRequest(_)
         | EventMsg::StreamError(_)
         | EventMsg::PatchApplyBegin(_)
         | EventMsg::PatchApplyUpdated(_)

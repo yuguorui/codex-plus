@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::sync::Weak;
 
+use codex_protocol::approvals::ExtensionToolApprovalRequestEvent;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ReviewDecision;
 use codex_tools::ExtensionTurnItem;
 use codex_tools::ToolApprovalDecision;
 use codex_tools::ToolApprovalFuture;
@@ -244,42 +246,25 @@ impl TurnItemEmitter for CoreTurnItemEmitter {
                 return ToolApprovalDecision::Unavailable;
             };
             let turn = step_context.turn.as_ref();
-            let approve_label = request.approve_label.clone();
-            let response = session
-                .request_user_input(
+            let decision = session
+                .request_extension_tool_approval_event(
                     turn,
-                    request.call_id,
-                    codex_protocol::request_user_input::RequestUserInputArgs {
-                        questions: vec![
-                            codex_protocol::request_user_input::RequestUserInputQuestion {
-                                id: request.id.clone(),
-                                header: request.header,
-                                question: request.question,
-                                is_other: false,
-                                is_secret: false,
-                                options: Some(vec![
-                                    codex_protocol::request_user_input::RequestUserInputQuestionOption {
-                                        label: request.approve_label,
-                                        description: "Approve this extension action.".to_string(),
-                                    },
-                                    codex_protocol::request_user_input::RequestUserInputQuestionOption {
-                                        label: request.deny_label,
-                                        description: "Do not perform this extension action."
-                                            .to_string(),
-                                    },
-                                ]),
-                            },
-                        ],
-                        is_blocking: true,
-                        auto_resolution_ms: None,
+                    ExtensionToolApprovalRequestEvent {
+                        call_id: request.call_id,
+                        turn_id: turn.sub_id.clone(),
+                        tool_name: self.permission_hook_name.name().to_string(),
+                        header: request.header,
+                        question: request.question,
+                        approve_label: request.approve_label,
+                        deny_label: request.deny_label,
+                        allow_for_session_label: None,
                     },
                 )
                 .await;
-            let approved = response
-                .as_ref()
-                .and_then(|response| response.answers.get(&request.id))
-                .is_some_and(|answer| answer.answers.iter().any(|value| value == &approve_label));
-            if approved {
+            if matches!(
+                decision,
+                ReviewDecision::Approved | ReviewDecision::ApprovedForSession
+            ) {
                 ToolApprovalDecision::Approved
             } else {
                 ToolApprovalDecision::Denied

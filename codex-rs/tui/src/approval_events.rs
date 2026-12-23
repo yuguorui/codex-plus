@@ -121,3 +121,17 @@ pub(crate) struct ApplyPatchApprovalRequestEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) grant_root: Option<PathBuf>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ExtensionToolApprovalRequestEvent {
+    pub(crate) call_id: String,
+    #[serde(default)]
+    pub(crate) turn_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) approve_label: String,
+    pub(crate) deny_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allow_for_session_label: Option<String>,
+}

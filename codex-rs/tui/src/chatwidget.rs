@@ -45,6 +45,7 @@ use crate::app_command::AppCommand;
 use crate::app_event::HistoryLookupResponse;
 use crate::approval_events::ApplyPatchApprovalRequestEvent;
 use crate::approval_events::ExecApprovalRequestEvent;
+use crate::approval_events::ExtensionToolApprovalRequestEvent;
 use crate::backend_id::BackendId;
 use crate::bottom_pane::StatusLineItem;
 use crate::bottom_pane::StatusLineSetupView;
@@ -88,6 +89,7 @@ use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_app_server_protocol::CreditsSnapshot;
 use codex_app_server_protocol::ErrorNotification;
+use codex_app_server_protocol::ExtensionToolRequestApprovalParams;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::FileUpdateChange;
 use codex_app_server_protocol::GuardianApprovalReviewAction;
@@ -205,6 +207,7 @@ use crate::bottom_pane::ColumnWidthMode;
 use crate::bottom_pane::DOUBLE_PRESS_QUIT_SHORTCUT_ENABLED;
 use crate::bottom_pane::ExecApprovalRequest;
 use crate::bottom_pane::ExperimentalFeaturesView;
+use crate::bottom_pane::ExtensionToolApprovalRequest;
 use crate::bottom_pane::GoalStatusIndicator;
 use crate::bottom_pane::HistoryEntry;
 use crate::bottom_pane::InputResult;
@@ -1042,6 +1045,21 @@ fn patch_approval_request_from_params(
     }
 }
 
+fn extension_tool_approval_request_from_params(
+    params: ExtensionToolRequestApprovalParams,
+) -> ExtensionToolApprovalRequestEvent {
+    ExtensionToolApprovalRequestEvent {
+        call_id: params.item_id,
+        turn_id: params.turn_id,
+        tool_name: params.tool_name,
+        header: params.header,
+        question: params.question,
+        approve_label: params.approve_label,
+        deny_label: params.deny_label,
+        allow_for_session_label: params.allow_for_session_label,
+    }
+}
+
 fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsageInfo {
     TokenUsageInfo {
         total_token_usage: token_usage.total.into(),
@@ -1144,6 +1162,7 @@ impl ChatWidget {
         let request_thread_id = match request {
             ResolvedAppServerRequest::ExecApproval { thread_id, .. }
             | ResolvedAppServerRequest::FileChangeApproval { thread_id, .. }
+            | ResolvedAppServerRequest::ExtensionToolApproval { thread_id, .. }
             | ResolvedAppServerRequest::AppSignIn { thread_id, .. }
             | ResolvedAppServerRequest::PermissionsApproval { thread_id, .. } => {
                 Some(thread_id.as_str())

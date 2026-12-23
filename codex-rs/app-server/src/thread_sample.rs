@@ -359,6 +359,7 @@ impl SampleTask {
                     }
                     EventMsg::ExecApprovalRequest(_)
                     | EventMsg::ApplyPatchApprovalRequest(_)
+                    | EventMsg::ExtensionToolApprovalRequest(_)
                     | EventMsg::RequestPermissions(_)
                     | EventMsg::RequestUserInput(_)
                     | EventMsg::DynamicToolCallRequest(_)

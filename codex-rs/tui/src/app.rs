@@ -32,6 +32,7 @@ use crate::bottom_pane::ApplyPatchApprovalRequest;
 use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::BottomPaneView;
 use crate::bottom_pane::ExecApprovalRequest;
+use crate::bottom_pane::ExtensionToolApprovalRequest;
 use crate::bottom_pane::FeedbackAudience;
 use crate::bottom_pane::McpElicitationApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;

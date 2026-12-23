@@ -442,3 +442,39 @@ fn network_hook_cwd_overrides_only_local_commands() {
         );
     }
 }
+
+#[test]
+fn extension_tool_approval_scope_prefers_named_workflow_then_sha_then_tool() {
+    assert_eq!(
+        extension_tool_approval_scope(
+            "Workflow",
+            &serde_json::json!({
+                "origin": "project",
+                "name": "deploy-staging",
+                "definitionSha256": "abc123",
+            }),
+        ),
+        (
+            "workflow:deploy-staging".to_string(),
+            "workflow `deploy-staging`".to_string(),
+        )
+    );
+    assert_eq!(
+        extension_tool_approval_scope(
+            "Workflow",
+            &serde_json::json!({
+                "origin": "inline",
+                "name": "inline-workflow",
+                "definitionSha256": "deadbeef",
+            }),
+        ),
+        (
+            "workflow-sha:deadbeef".to_string(),
+            "this workflow".to_string(),
+        )
+    );
+    assert_eq!(
+        extension_tool_approval_scope("CustomTool", &serde_json::json!({})),
+        ("tool:CustomTool".to_string(), "CustomTool".to_string())
+    );
+}

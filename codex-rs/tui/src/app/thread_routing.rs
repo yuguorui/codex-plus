@@ -472,6 +472,22 @@ impl App {
                     ApprovalRequest::ApplyPatch(approval),
                 ))
             }
+            ServerRequest::ExtensionToolRequestApproval { params, .. } => {
+                let approval = ExtensionToolApprovalRequest {
+                    thread_id,
+                    thread_label,
+                    id: params.item_id.clone(),
+                    tool_name: params.tool_name.clone(),
+                    header: params.header.clone(),
+                    question: params.question.clone(),
+                    approve_label: params.approve_label.clone(),
+                    deny_label: params.deny_label.clone(),
+                    allow_for_session_label: params.allow_for_session_label.clone(),
+                };
+                Some(ThreadInteractiveRequest::Approval(
+                    ApprovalRequest::ExtensionTool(approval),
+                ))
+            }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
                 if let Some(params) = AppLinkViewParams::from_url_app_server_request(
                     thread_id,
