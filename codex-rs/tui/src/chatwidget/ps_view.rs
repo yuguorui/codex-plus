@@ -1,6 +1,7 @@
 //! Interactive `/ps` process picker and real-time output viewer.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -12,6 +13,9 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Stylize;
@@ -19,6 +23,7 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
 use tokio::sync::watch;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::ChatWidget;
 use super::StatusCopyFeedback;
@@ -46,6 +51,11 @@ use crate::keymap::ListKeymap;
 use crate::live_wrap::take_prefix_by_width;
 use crate::render::renderable::Renderable;
 use crate::style::accent_color;
+use crate::style::selection_style;
+use crate::text_selection::SelectionUnit;
+use crate::text_selection::click_count;
+use crate::text_selection::is_copy_key;
+use crate::width::display_width;
 use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_lines;
 
@@ -56,8 +66,9 @@ const MAX_PS_OUTPUT_LINES: usize = 1_000;
 const MAX_RECENT_EXITED: usize = 16;
 const MIN_OUTPUT_BODY_ROWS: u16 = 6;
 const MAX_OUTPUT_BODY_ROWS: u16 = 20;
-const HEADER_ROWS: u16 = 3;
+const MAX_CMD_HEADER_ROWS: u16 = 6;
 const FOOTER_ROWS: u16 = 2;
+const WHEEL_SCROLL_LINES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PsProcessKind {
@@ -229,35 +240,43 @@ impl PsProcessRecord {
 
     fn list_item(&self) -> SelectionItem {
         let key = self.key.clone();
-        let mut description_parts = vec![self.status_label()];
-        if self.kind == PsProcessKind::Terminal {
-            description_parts.push(format!("pid {}", self.key));
+        let id_label = if self.kind == PsProcessKind::Terminal {
+            format!("pid {}", self.key)
         } else {
-            description_parts.push(self.key.clone());
-        }
-        description_parts.push(self.elapsed_label());
+            self.key.clone()
+        };
+        let name = format!(
+            "{id_label} · {} · {}",
+            self.status_label(),
+            self.elapsed_label()
+        );
+        let command = sanitize_single_line(&self.command_display);
+        let mut description = if command.is_empty() {
+            "(command unavailable)".to_string()
+        } else {
+            command.clone()
+        };
         if let Some(latest) = self.latest_non_empty_line() {
             let single_line = sanitize_single_line(&latest);
-            let (snippet, remainder, _) = take_prefix_by_width(&single_line, 64);
+            let (snippet, remainder, _) = take_prefix_by_width(&single_line, 72);
             if remainder.is_empty() {
-                description_parts.push(snippet.to_string());
+                description.push_str(&format!("  ↳ {snippet}"));
             } else {
-                description_parts.push(format!("{snippet}…"));
+                description.push_str(&format!("  ↳ {snippet}…"));
             }
         } else if self.kind == PsProcessKind::Terminal && self.status.is_running() {
-            description_parts.push("waiting for output".to_string());
+            description.push_str("  ↳ waiting for output");
         }
 
-        let name = sanitize_single_line(&self.command_display);
         SelectionItem {
-            name: name.clone(),
+            name,
             name_prefix_spans: vec![self.status_icon(), " ".into()],
-            description: Some(description_parts.join(" · ")),
+            description: Some(description),
             actions: vec![Box::new(move |tx| {
                 tx.send(AppEvent::OpenPsProcessOutput { key: key.clone() });
             })],
             dismiss_on_select: false,
-            search_value: Some(format!("{name} {}", self.key)),
+            search_value: Some(format!("{command} {}", self.key)),
             ..Default::default()
         }
     }
@@ -418,7 +437,7 @@ impl PsSharedState {
             initial_selected_idx: selected,
             is_searchable: total_items > 8,
             search_placeholder: Some("Search background processes".to_string()),
-            row_display: SelectionRowDisplay::SingleLine,
+            row_display: SelectionRowDisplay::Wrapped,
             ..Default::default()
         }
     }
@@ -487,6 +506,20 @@ impl PsState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct TextPoint {
+    row: usize,
+    byte: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PsTextSelection {
+    anchor: TextPoint,
+    head: TextPoint,
+    unit: SelectionUnit,
+    dragging: bool,
+}
+
 struct PsOutputView {
     shared: Arc<Mutex<PsSharedState>>,
     selected_key: String,
@@ -498,6 +531,12 @@ struct PsOutputView {
     follow: Cell<bool>,
     last_body_height: Cell<usize>,
     last_total_wrapped: Cell<usize>,
+    view_area: Cell<Rect>,
+    body_area: Cell<Rect>,
+    rendered_rows: RefCell<Vec<String>>,
+    has_real_output: Cell<bool>,
+    selection: RefCell<Option<PsTextSelection>>,
+    last_click: RefCell<Option<(Instant, u16, u16, u8)>>,
     done: bool,
 }
 
@@ -520,6 +559,12 @@ impl PsOutputView {
             follow: Cell::new(true),
             last_body_height: Cell::new(usize::from(MIN_OUTPUT_BODY_ROWS)),
             last_total_wrapped: Cell::new(0),
+            view_area: Cell::new(Rect::default()),
+            body_area: Cell::new(Rect::default()),
+            rendered_rows: RefCell::new(Vec::new()),
+            has_real_output: Cell::new(false),
+            selection: RefCell::new(None),
+            last_click: RefCell::new(None),
             done: false,
         }
     }
@@ -552,6 +597,7 @@ impl PsOutputView {
         self.selected_key = keys[next].clone();
         self.scroll_offset.set(0);
         self.follow.set(true);
+        self.clear_selection();
     }
 
     fn max_scroll_offset(&self) -> usize {
@@ -574,7 +620,7 @@ impl PsOutputView {
             .saturating_add(lines)
             .min(max_offset);
         self.scroll_offset.set(next);
-        if next >= max_offset {
+        if next >= max_offset && !self.has_selection() {
             self.follow.set(true);
         }
     }
@@ -593,24 +639,107 @@ impl PsOutputView {
         if self.follow.get() {
             self.follow.set(false);
         } else {
+            self.clear_selection();
             self.jump_bottom();
         }
     }
 
-    fn copy_output(&self) {
-        let Some((record, _, _)) = self.snapshot_record() else {
-            return;
-        };
-        let text = record.rendered_lines().join("\n");
+    fn has_selection(&self) -> bool {
+        self.selected_text().is_some()
+    }
+
+    fn clear_selection(&self) {
+        self.selection.borrow_mut().take();
+    }
+
+    fn show_local_notice(&self, message: String) {
+        let duration = Duration::from_secs(3);
+        let _ = self
+            .feedback
+            .send(Some((Instant::now() + duration, Line::from(message.dim()))));
+    }
+
+    fn copy_text(&self, text: String, label: String) {
         self.tx.send(AppEvent::CopySelection {
             text: text.into(),
-            label: format!("Process {} output", record.key),
+            label,
             format: CopyFormat::PlainText,
             feedback: Some(self.feedback.clone()),
         });
     }
 
-    fn wrapped_output_lines(&self, record: &PsProcessRecord, width: u16) -> Vec<Line<'static>> {
+    fn copy_output_or_selection(&self) {
+        if let Some(selected) = self.selected_text() {
+            self.copy_text(selected, "selection".to_string());
+            return;
+        }
+        let Some((record, _, _)) = self.snapshot_record() else {
+            return;
+        };
+        let text = record.rendered_lines().join("\n");
+        if text.is_empty() {
+            self.show_local_notice("No output to copy".to_string());
+            return;
+        }
+        self.copy_text(text, format!("process {} output", record.key));
+    }
+
+    fn copy_command_or_selection(&self) {
+        if let Some(selected) = self.selected_text() {
+            self.copy_text(selected, "selection".to_string());
+            return;
+        }
+        let Some((record, _, _)) = self.snapshot_record() else {
+            return;
+        };
+        if record.command_display.is_empty() {
+            self.show_local_notice("No command to copy".to_string());
+            return;
+        }
+        self.copy_text(record.command_display, "command".to_string());
+    }
+
+    fn wrapped_command_lines(&self, record: &PsProcessRecord, width: u16) -> Vec<Line<'static>> {
+        let cmd = sanitize_single_line(&record.command_display);
+        let text = if cmd.is_empty() {
+            "(command unavailable)".to_string()
+        } else {
+            cmd
+        };
+        let prefix = "$ ";
+        let indent = "  ";
+        let wrap_width = usize::from(width.max(4))
+            .saturating_sub(prefix.len())
+            .max(1);
+        let wrapped = adaptive_wrap_lines([Line::from(text)], RtOptions::new(wrap_width));
+        let total = wrapped.len();
+        let max_rows = usize::from(MAX_CMD_HEADER_ROWS);
+        let mut out = Vec::with_capacity(total.min(max_rows));
+        for (idx, line) in wrapped.into_iter().take(max_rows).enumerate() {
+            let lead = if idx == 0 { prefix } else { indent };
+            let mut spans = vec![lead.dim()];
+            let content = line_plain_text(&line);
+            if idx + 1 == max_rows && total > max_rows {
+                let budget = wrap_width.saturating_sub(1);
+                let (clipped, _, _) = take_prefix_by_width(&content, budget);
+                spans.push(clipped.to_string().fg(accent_color()));
+                spans.push("…".dim());
+            } else {
+                spans.push(content.fg(accent_color()));
+            }
+            out.push(Line::from(spans));
+        }
+        if out.is_empty() {
+            out.push(Line::from(vec![prefix.dim()]));
+        }
+        out
+    }
+
+    fn wrapped_output_lines(
+        &self,
+        record: &PsProcessRecord,
+        width: u16,
+    ) -> (Vec<Line<'static>>, bool) {
         let raw_lines = record.rendered_lines();
         if raw_lines.is_empty() {
             let placeholder = match (record.kind, record.status) {
@@ -623,7 +752,7 @@ impl PsOutputView {
                 (PsProcessKind::Terminal, PsProcessStatus::Running) => "Waiting for output...",
                 (PsProcessKind::Terminal, PsProcessStatus::Exited { .. }) => "No output captured.",
             };
-            return vec![Line::from(placeholder.dim().italic())];
+            return (vec![Line::from(placeholder.dim().italic())], false);
         }
         let wrap_width = usize::from(width.max(1));
         let mut lines = Vec::new();
@@ -642,7 +771,105 @@ impl PsOutputView {
             RtOptions::new(wrap_width),
         );
         lines.extend(wrapped);
-        lines
+        (lines, true)
+    }
+
+    fn hit_test_body(&self, column: u16, row: u16, clamp: bool) -> Option<TextPoint> {
+        let body = self.body_area.get();
+        if body.is_empty() {
+            return None;
+        }
+        if !clamp && !body.contains((column, row).into()) {
+            return None;
+        }
+        let rows = self.rendered_rows.borrow();
+        if rows.is_empty() {
+            return None;
+        }
+        let clamped_row = row.clamp(body.top(), body.bottom().saturating_sub(1));
+        let relative_row = usize::from(clamped_row.saturating_sub(body.top()));
+        let visual_row = self
+            .scroll_offset
+            .get()
+            .saturating_add(relative_row)
+            .min(rows.len().saturating_sub(1));
+        let line_text = &rows[visual_row];
+        let byte = if column < body.left() {
+            0
+        } else if column >= body.right() {
+            line_text.len()
+        } else {
+            column_to_byte_offset(line_text, usize::from(column.saturating_sub(body.left())))
+        };
+        Some(TextPoint {
+            row: visual_row,
+            byte,
+        })
+    }
+
+    fn ordered_selection_bounds(&self, rows: &[String]) -> Option<(TextPoint, TextPoint)> {
+        let selection = self.selection.borrow();
+        let selection = selection.as_ref()?;
+        if rows.is_empty() {
+            return None;
+        }
+        let clamp_point = |point: TextPoint| {
+            let row = point.row.min(rows.len().saturating_sub(1));
+            let line = &rows[row];
+            let byte = line.floor_char_boundary(point.byte.min(line.len()));
+            TextPoint { row, byte }
+        };
+        let anchor = clamp_point(selection.anchor);
+        let head = clamp_point(selection.head);
+        let (start, end) = if anchor <= head {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        match selection.unit {
+            SelectionUnit::Character => (start != end).then_some((start, end)),
+            SelectionUnit::Word => {
+                let start_range = SelectionUnit::Word.range(&rows[start.row], start.byte);
+                let end_range = SelectionUnit::Word.range(&rows[end.row], end.byte);
+                let resolved_start = TextPoint {
+                    row: start.row,
+                    byte: start_range.start,
+                };
+                let resolved_end = TextPoint {
+                    row: end.row,
+                    byte: end_range.end,
+                };
+                (resolved_start != resolved_end).then_some((resolved_start, resolved_end))
+            }
+            SelectionUnit::Line => {
+                let resolved_start = TextPoint {
+                    row: start.row,
+                    byte: 0,
+                };
+                let resolved_end = TextPoint {
+                    row: end.row,
+                    byte: rows[end.row].len(),
+                };
+                Some((resolved_start, resolved_end))
+            }
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let rows = self.rendered_rows.borrow();
+        let (start, end) = self.ordered_selection_bounds(&rows)?;
+        if start.row == end.row {
+            let slice = &rows[start.row][start.byte..end.byte];
+            return (!slice.is_empty()).then(|| slice.to_string());
+        }
+        let mut parts = Vec::with_capacity(end.row - start.row + 1);
+        parts.push(&rows[start.row][start.byte..]);
+        for row in (start.row + 1)..end.row {
+            parts.push(rows[row].as_str());
+        }
+        parts.push(&rows[end.row][..end.byte]);
+        let joined = parts.join("\n");
+        (!joined.is_empty()).then_some(joined)
     }
 
     fn footer_hints(&self, total_processes: usize) -> Line<'static> {
@@ -656,13 +883,24 @@ impl PsOutputView {
             spans.push(label.to_string().dim());
         };
         push_hint("↑/↓", "scroll");
-        push_hint("PgUp/PgDn", "page");
         push_hint("f", if self.follow.get() { "pause" } else { "follow" });
         if total_processes > 1 {
             push_hint("←/→", "switch");
         }
-        push_hint("c", "copy");
-        push_hint("Esc", "back");
+        if self.has_selection() {
+            push_hint("c", "copy sel");
+        } else {
+            push_hint("c", "copy");
+            push_hint("C", "cmd");
+        }
+        push_hint(
+            "Esc",
+            if self.has_selection() {
+                "clear"
+            } else {
+                "back"
+            },
+        );
         Line::from(spans)
     }
 }
@@ -698,8 +936,97 @@ impl BottomPaneView for PsOutputView {
         }
     }
 
+    fn handle_mouse(&mut self, event: MouseEvent, copy_on_select: bool) -> bool {
+        let pos = (event.column, event.row).into();
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                if self.view_area.get().contains(pos) {
+                    self.scroll_up(WHEEL_SCROLL_LINES);
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::ScrollDown => {
+                if self.view_area.get().contains(pos) {
+                    self.scroll_down(WHEEL_SCROLL_LINES);
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.has_real_output.get()
+                    && let Some(point) = self.hit_test_body(event.column, event.row, false)
+                {
+                    let clicks =
+                        click_count(&mut self.last_click.borrow_mut(), event.column, event.row);
+                    let unit = SelectionUnit::from_clicks(clicks);
+                    self.follow.set(false);
+                    *self.selection.borrow_mut() = Some(PsTextSelection {
+                        anchor: point,
+                        head: point,
+                        unit,
+                        dragging: true,
+                    });
+                    return true;
+                }
+                if self.view_area.get().contains(pos) {
+                    self.clear_selection();
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let is_dragging = self.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+                if !is_dragging {
+                    return false;
+                }
+                let body = self.body_area.get();
+                if event.row < body.top() {
+                    self.scroll_up(1);
+                } else if event.row >= body.bottom() {
+                    self.scroll_down(1);
+                }
+                if let Some(point) = self.hit_test_body(event.column, event.row, true)
+                    && let Some(selection) = self.selection.borrow_mut().as_mut()
+                {
+                    selection.head = point;
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let was_dragging = self
+                    .selection
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|selection| {
+                        let dragging = selection.dragging;
+                        selection.dragging = false;
+                        dragging
+                    });
+                if !was_dragging {
+                    return false;
+                }
+                if let Some(selected) = self.selected_text() {
+                    if copy_on_select {
+                        self.copy_text(selected, "selection".to_string());
+                    }
+                } else {
+                    self.clear_selection();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_key_event(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
+            return;
+        }
+        if is_copy_key(key) {
+            if key.kind == KeyEventKind::Press {
+                self.copy_output_or_selection();
+            }
             return;
         }
         let page_step = self.last_body_height.get().saturating_sub(1).max(1);
@@ -713,8 +1040,18 @@ impl BottomPaneView for PsOutputView {
             Some(ListAction::JumpBottom) => self.jump_bottom(),
             Some(ListAction::MoveLeft) => self.switch_process(-1),
             Some(ListAction::MoveRight) => self.switch_process(1),
-            Some(ListAction::Cancel) => self.done = true,
-            Some(ListAction::Accept) => {}
+            Some(ListAction::Cancel) => {
+                if self.has_selection() {
+                    self.clear_selection();
+                } else {
+                    self.done = true;
+                }
+            }
+            Some(ListAction::Accept) => {
+                if key.kind == KeyEventKind::Press && self.has_selection() {
+                    self.copy_output_or_selection();
+                }
+            }
             None => match (key.code, key.modifiers) {
                 (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.scroll_up(half_page),
                 (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.scroll_down(half_page),
@@ -727,7 +1064,16 @@ impl BottomPaneView for PsOutputView {
                     self.switch_process(1);
                 }
                 (KeyCode::BackTab, _) => self.switch_process(-1),
-                (KeyCode::Char('c'), KeyModifiers::NONE) => self.copy_output(),
+                (KeyCode::Char('c' | 'y'), KeyModifiers::NONE) => {
+                    if key.kind == KeyEventKind::Press {
+                        self.copy_output_or_selection();
+                    }
+                }
+                (KeyCode::Char('C'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    if key.kind == KeyEventKind::Press {
+                        self.copy_command_or_selection();
+                    }
+                }
                 (KeyCode::Char('q'), KeyModifiers::NONE) => self.done = true,
                 _ => {}
             },
@@ -739,6 +1085,11 @@ impl BottomPaneView for PsOutputView {
     }
 
     fn on_ctrl_c(&mut self) -> CancellationEvent {
+        if self.has_selection() {
+            self.copy_output_or_selection();
+            self.clear_selection();
+            return CancellationEvent::Handled;
+        }
         self.done = true;
         CancellationEvent::Handled
     }
@@ -751,21 +1102,30 @@ impl BottomPaneView for PsOutputView {
 impl Renderable for PsOutputView {
     fn desired_height(&self, width: u16) -> u16 {
         let inner_width = popup_content_width(width).max(1);
-        let content_rows = self
+        let (cmd_rows, content_rows) = self
             .snapshot_record()
-            .map(|(record, _, _)| self.wrapped_output_lines(&record, inner_width).len())
-            .unwrap_or(1);
+            .map(|(record, _, _)| {
+                let cmd_rows = self.wrapped_command_lines(&record, inner_width).len();
+                let (wrapped, _) = self.wrapped_output_lines(&record, inner_width);
+                (cmd_rows, wrapped.len())
+            })
+            .unwrap_or((1, 1));
+        let header_rows = 1u16
+            .saturating_add(u16::try_from(cmd_rows).unwrap_or(MAX_CMD_HEADER_ROWS))
+            .saturating_add(1);
         let body_rows = u16::try_from(content_rows)
             .unwrap_or(MAX_OUTPUT_BODY_ROWS)
             .clamp(MIN_OUTPUT_BODY_ROWS, MAX_OUTPUT_BODY_ROWS);
         body_rows
-            .saturating_add(HEADER_ROWS)
+            .saturating_add(header_rows)
             .saturating_add(FOOTER_ROWS)
             .saturating_add(menu_surface_padding_height())
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.view_area.set(area);
         if area.is_empty() {
+            self.body_area.set(Rect::default());
             return;
         }
         let padded = render_menu_surface(area, buf);
@@ -775,10 +1135,12 @@ impl Renderable for PsOutputView {
             area
         };
         if inner.height < 3 || inner.width == 0 {
+            self.body_area.set(Rect::default());
             return;
         }
 
         let Some((record, position, total_processes)) = self.snapshot_record() else {
+            self.body_area.set(Rect::default());
             Line::from("Process is no longer available.".dim())
                 .render(Rect { height: 1, ..inner }, buf);
             return;
@@ -815,6 +1177,7 @@ impl Renderable for PsOutputView {
             .as_ref()
             .filter(|(expiry, _)| *expiry > Instant::now())
             .map(|(_, line)| line.clone());
+        let has_notice = notice_line.is_some();
         let follow_badge = if let Some(notice) = notice_line {
             notice
         } else if self.follow.get() {
@@ -825,43 +1188,52 @@ impl Renderable for PsOutputView {
         if title_line.width() + 2 + follow_badge.width() <= usize::from(header_row.width) {
             title_line.render(header_row, buf);
             follow_badge.right_aligned().render(header_row, buf);
+        } else if has_notice {
+            follow_badge.render(header_row, buf);
         } else {
             title_line.render(header_row, buf);
         }
 
-        // Row 1: command display.
-        if inner.height >= 4 {
+        // Rows 1..: full wrapped command display (dynamically sized, capped so body stays visible).
+        let footer_height = if inner.height >= 5 { FOOTER_ROWS } else { 1 };
+        let cmd_lines = self.wrapped_command_lines(&record, inner.width);
+        let max_cmd_budget = inner
+            .height
+            .saturating_sub(1 + footer_height + 2)
+            .min(MAX_CMD_HEADER_ROWS);
+        let visible_cmd_rows = u16::try_from(cmd_lines.len())
+            .unwrap_or(MAX_CMD_HEADER_ROWS)
+            .min(max_cmd_budget);
+        for (idx, cmd_line) in cmd_lines
+            .iter()
+            .take(usize::from(visible_cmd_rows))
+            .enumerate()
+        {
             let cmd_row = Rect {
-                y: inner.y + 1,
+                y: inner.y + 1 + idx as u16,
                 height: 1,
                 ..inner
             };
-            let cmd = sanitize_single_line(&record.command_display);
-            let prefix = "$ ";
-            let budget = usize::from(cmd_row.width).saturating_sub(prefix.len());
-            let (snippet, remainder, _) = take_prefix_by_width(&cmd, budget);
-            let cmd_line = if remainder.is_empty() {
-                Line::from(vec![prefix.dim(), snippet.to_string().fg(accent_color())])
-            } else {
-                let (shorter, _, _) = take_prefix_by_width(&cmd, budget.saturating_sub(1));
-                Line::from(vec![
-                    prefix.dim(),
-                    shorter.to_string().fg(accent_color()),
-                    "…".dim(),
-                ])
-            };
-            cmd_line.render(cmd_row, buf);
+            Widget::render(cmd_line, cmd_row, buf);
         }
 
-        let header_height = if inner.height >= 6 { HEADER_ROWS } else { 2 };
-        let footer_height = if inner.height >= 5 { FOOTER_ROWS } else { 1 };
+        let spacer_row = u16::from(
+            inner.height >= 1 + visible_cmd_rows + 1 + footer_height + 1 && visible_cmd_rows > 0,
+        );
+        let header_height = 1u16
+            .saturating_add(visible_cmd_rows)
+            .saturating_add(spacer_row);
         let body_y = inner.y.saturating_add(header_height);
         let body_height = inner
             .height
             .saturating_sub(header_height)
             .saturating_sub(footer_height);
+        let body_rect = Rect::new(inner.x, body_y, inner.width, body_height);
+        self.body_area.set(body_rect);
 
-        let wrapped = self.wrapped_output_lines(&record, inner.width);
+        let (wrapped, has_real_output) = self.wrapped_output_lines(&record, inner.width);
+        self.has_real_output.set(has_real_output);
+        let plain_rows: Vec<String> = wrapped.iter().map(line_plain_text).collect();
         let total_wrapped = wrapped.len();
         let body_rows = usize::from(body_height);
         self.last_body_height.set(body_rows.max(1));
@@ -875,10 +1247,49 @@ impl Renderable for PsOutputView {
         };
         self.scroll_offset.set(offset);
 
+        let selection_bounds = if has_real_output {
+            self.ordered_selection_bounds(&plain_rows)
+        } else {
+            None
+        };
+        *self.rendered_rows.borrow_mut() = plain_rows;
+
+        let rows_ref = self.rendered_rows.borrow();
         for (idx, line) in wrapped.iter().skip(offset).take(body_rows).enumerate() {
-            let row = Rect::new(inner.x, body_y + idx as u16, inner.width, 1);
+            let visual_row = offset + idx;
+            let y = body_y + idx as u16;
+            let row = Rect::new(inner.x, y, inner.width, 1);
             Widget::render(line, row, buf);
+
+            if let Some((start, end)) = selection_bounds
+                && visual_row >= start.row
+                && visual_row <= end.row
+                && let Some(row_text) = rows_ref.get(visual_row)
+            {
+                let start_byte = if visual_row == start.row {
+                    start.byte.min(row_text.len())
+                } else {
+                    0
+                };
+                let end_byte = if visual_row == end.row {
+                    end.byte.min(row_text.len())
+                } else {
+                    row_text.len()
+                };
+                if start_byte < end_byte {
+                    let col_start =
+                        u16::try_from(display_width(&row_text[..start_byte])).unwrap_or(u16::MAX);
+                    let col_end =
+                        u16::try_from(display_width(&row_text[..end_byte])).unwrap_or(u16::MAX);
+                    let x0 = inner.x.saturating_add(col_start).min(inner.right());
+                    let x1 = inner.x.saturating_add(col_end).min(inner.right());
+                    if x1 > x0 {
+                        buf.set_style(Rect::new(x0, y, x1 - x0, 1), selection_style());
+                    }
+                }
+            }
         }
+        drop(rows_ref);
 
         let gutter_width = area.right().saturating_sub(inner.right());
         if gutter_width > 0 && body_height > 0 {
@@ -915,6 +1326,26 @@ impl Renderable for PsOutputView {
             hints.render(footer_row, buf);
         }
     }
+}
+
+fn line_plain_text(line: &Line<'_>) -> String {
+    let mut text = String::new();
+    for span in &line.spans {
+        text.push_str(span.content.as_ref());
+    }
+    text
+}
+
+fn column_to_byte_offset(text: &str, target_col: usize) -> usize {
+    let mut col = 0usize;
+    for (byte_idx, grapheme) in text.grapheme_indices(/*is_extended*/ true) {
+        let width = display_width(grapheme);
+        if col + width > target_col {
+            return byte_idx;
+        }
+        col = col.saturating_add(width);
+    }
+    text.len()
 }
 
 fn sanitize_single_line(text: &str) -> String {
@@ -1083,6 +1514,17 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
+        // Shift+C copies the full command line.
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT));
+        let cmd_event = rx.try_recv().expect("copy command event");
+        match cmd_event {
+            AppEvent::CopySelection { text, label, .. } => {
+                assert_eq!(text.as_ref(), "npm run dev");
+                assert_eq!(label, "command");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
         // Process exit keeps output readable and flips status to exited.
         state.on_process_end("102", "call-102", Some(0), Some(4200), None);
         let exited = render_view_to_string(&view, 80, 14);
@@ -1097,14 +1539,102 @@ mod tests {
         assert!(view.is_complete());
     }
 
+    #[test]
+    fn ps_output_view_supports_mouse_selection_copy_and_full_wrapped_command() {
+        let state = PsState::default();
+        let long_cmd = "python3 train.py --learning-rate 1e-4 --batch-size 64 --dataset /data/corpus/v2 --checkpoint-dir /tmp/runs/exp-42";
+        state.on_process_begin(
+            "202".to_string(),
+            "call-202".to_string(),
+            long_cmd.to_string(),
+            PsProcessKind::Terminal,
+        );
+        state.on_output_delta("call-202", "alpha beta gamma\nsecond output line\n");
+
+        let (tx_raw, mut rx) = unbounded_channel();
+        let tx = AppEventSender::new(tx_raw);
+        let mut view = PsOutputView::new(
+            Arc::clone(&state.shared),
+            "202".to_string(),
+            tx,
+            crate::keymap::RuntimeKeymap::default_list(),
+        );
+
+        let rendered = render_view_to_string(&view, 60, 16);
+        assert!(
+            rendered.contains("--checkpoint-dir")
+                && rendered.contains("/tmp/runs/")
+                && rendered.contains("exp-42"),
+            "expected full wrapped command arguments in header, got:\n{rendered}"
+        );
+
+        let body = view.body_area.get();
+        // Drag across "beta" on the first output row ("alpha beta gamma").
+        assert!(view.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: body.x + 6,
+                row: body.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            /*copy_on_select*/ true,
+        ));
+        assert!(view.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: body.x + 10,
+                row: body.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            /*copy_on_select*/ true,
+        ));
+        assert!(view.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: body.x + 10,
+                row: body.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            /*copy_on_select*/ true,
+        ));
+
+        let auto_copied = rx.try_recv().expect("auto copy on mouse release");
+        match auto_copied {
+            AppEvent::CopySelection { text, label, .. } => {
+                assert_eq!(text.as_ref(), "beta");
+                assert_eq!(label, "selection");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Cmd+C while selection is active copies the selected text.
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER));
+        let cmd_c = rx.try_recv().expect("cmd+c copies selection");
+        match cmd_c {
+            AppEvent::CopySelection { text, .. } => assert_eq!(text.as_ref(), "beta"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // First Esc clears selection instead of closing the view.
+        view.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!view.is_complete());
+        assert!(!view.has_selection());
+    }
+
     #[tokio::test]
     async fn ps_command_opens_picker_and_streams_into_output_view_while_idle() {
         let (mut chat, _tx, mut rx, _op_rx) = make_chatwidget_manual_with_sender().await;
-        chat.track_unified_exec_process_begin("call-bg", Some("77"), "tail -f app.log");
+        let long_cmd = "tail -f /var/log/my-service/production.log --lines=200 --retry";
+        chat.track_unified_exec_process_begin("call-bg", Some("77"), long_cmd);
         chat.on_exec_command_output_delta("call-bg", "booting...\n");
 
         chat.open_ps_view();
         assert_eq!(chat.bottom_pane.active_view_id(), Some(PS_LIST_VIEW_ID));
+        let list_rendered = render_view_to_string(&chat.bottom_pane, 90, 14);
+        assert!(
+            list_rendered.contains("--lines=200") && list_rendered.contains("--retry"),
+            "expected full command arguments in /ps picker, got:\n{list_rendered}"
+        );
 
         // Pressing Enter on the picker emits OpenPsProcessOutput.
         chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
