@@ -1582,6 +1582,20 @@ impl App {
                 tui.frame_requester().schedule_frame();
                 return Ok(true);
             }
+            let copy_on_select = self.local_settings.copy_on_select();
+            if self
+                .chat_widget
+                .handle_active_view_mouse(*mouse, copy_on_select)
+            {
+                if !is_vertical_wheel {
+                    self.end_transcript_selection();
+                    self.transcript_view.end_select_mode();
+                    self.transcript_view.cancel_search();
+                    self.transcript_view.clear_activity_focus();
+                }
+                tui.frame_requester().schedule_frame();
+                return Ok(true);
+            }
             if composer_ready && self.copy_composer_selection(tui, event) {
                 return Ok(true);
             }
