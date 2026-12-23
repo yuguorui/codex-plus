@@ -182,6 +182,16 @@ pub(crate) trait BottomPaneView: Renderable {
         false
     }
 
+    /// Optional mouse handler. Return true if the view handled the event and
+    /// needs a redraw.
+    fn handle_mouse(
+        &mut self,
+        _event: crossterm::event::MouseEvent,
+        _copy_on_select: bool,
+    ) -> bool {
+        false
+    }
+
     /// Flush any pending paste-burst state. Return true if state changed.
     ///
     /// This lets a modal that reuses `ChatComposer` participate in the same
